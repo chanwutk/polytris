@@ -110,8 +110,9 @@ def _worker(stage: Stage, index: int, in_q: mp.Queue, out_q: mp.Queue,
         # Tell every downstream process, and every saver, that this one is done.
         for _ in range(n_out_stops):
             out_q.put(STOP)
-        for _ in range(n_save_stops):
-            save_q.put(STOP)
+        if save_q is not None:
+            for _ in range(n_save_stops):
+                save_q.put(STOP)
     except BaseException:
         err_q.put(f'{stage.name}[{index}] failed on {_describe(msg)}:\n{traceback.format_exc()}')
         # Exiting flushes err_q's feeder thread, so the report reaches the caller.
@@ -120,6 +121,7 @@ def _worker(stage: Stage, index: int, in_q: mp.Queue, out_q: mp.Queue,
 
 def _saver(stage: Stage, index: int, save_q: mp.Queue, n_in_stops: int, err_q: mp.Queue) -> None:
     """A stage's saver: call stage.save on each output until every worker of the stage has finished."""
+    assert stage.save is not None, f'{stage.name}.saver[{index}] has no save function'
     msg = None
     try:
         stops = 0
