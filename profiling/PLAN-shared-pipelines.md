@@ -1,6 +1,7 @@
 # Plan: shared pipelines for profiling sweeps
 
-Status: agreed in review on 2026-11-30, not implemented.
+Status: agreed in review on 2026-11-30; implemented (profiling/shared.py, profiling/main.py).
+Pending until the current sweep ends (about 2026-12-02): the GPU equivalence test (`experiments/tests/integration/test_shared_pipeline_equivalence.py`, needs Gurobi) and the both-ways run (`experiments/measurements_gpu/shared_vs_isolated.py`).
 Goal: cut each configuration's ~20 s of repeated startup (imports, worker spawn, model loads, pools, shutdown) without changing what `runtime_s` measures or how execution's stages behave.
 
 ## Measured startup (GPU 5, 2026-11-30, s=16, r=0.5, no pruning, two runs each)
