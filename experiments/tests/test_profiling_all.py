@@ -16,7 +16,7 @@ exit 0
 """
 
 
-def run_driver(tmp_path: Path, fail_on: str | None) -> tuple[subprocess.CompletedProcess, str, list[str]]:
+def run_driver(tmp_path: Path, fail_on: str | None, **pinning: str) -> tuple[subprocess.CompletedProcess, str, list[str]]:
     bin_dir = tmp_path / 'bin'
     bin_dir.mkdir()
     docker = bin_dir / 'docker'
@@ -24,7 +24,7 @@ def run_driver(tmp_path: Path, fail_on: str | None) -> tuple[subprocess.Complete
     docker.chmod(docker.stat().st_mode | stat.S_IXUSR)
     calls = tmp_path / 'calls.txt'
     env = {**os.environ, 'PATH': f'{bin_dir}:{os.environ["PATH"]}', 'DATA_ROOT': str(tmp_path / 'data'),
-           'HOME': str(tmp_path), 'CALLS': str(calls)}
+           'HOME': str(tmp_path), 'CALLS': str(calls), **pinning}
     if fail_on is not None:
         env['FAIL_ON'] = fail_on
     done = subprocess.run(['bash', str(SCRIPT), str(REPO), 'a', 'b'], env=env, capture_output=True, text=True,
@@ -36,6 +36,18 @@ def run_driver(tmp_path: Path, fail_on: str | None) -> tuple[subprocess.Complete
 def exit_codes(driver_log: str) -> list[str]:
     """Each step's logged exit code, in order."""
     return [line.split()[-1] for line in driver_log.splitlines() if line.strip().split()[1:2] == ['exit']]
+
+
+def test_every_step_runs_on_gpu_0_pinned_to_its_numa_node_and_the_log_records_it(tmp_path):
+    _, log, calls = run_driver(tmp_path, fail_on=None)
+    assert all(' --gpus device=0 --cpuset-cpus 0-19,40-59 --cpuset-mems 0 ' in c for c in calls)
+    assert log.splitlines()[0].endswith('GPU 0, CPUs 0-19,40-59, memory node 0')
+
+
+def test_gpu_cpuset_and_mems_overrides_reach_every_step(tmp_path):
+    _, log, calls = run_driver(tmp_path, fail_on=None, GPU='5', CPUSET='20-39,60-79', MEMS='1')
+    assert len(calls) == 6 and all(' --gpus device=5 --cpuset-cpus 20-39,60-79 --cpuset-mems 1 ' in c for c in calls)
+    assert log.splitlines()[0].endswith('GPU 5, CPUs 20-39,60-79, memory node 1')
 
 
 def test_a_failed_step_is_logged_with_its_code_later_steps_run_and_the_summary_names_it(tmp_path):

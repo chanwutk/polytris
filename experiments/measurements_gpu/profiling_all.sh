@@ -5,7 +5,8 @@
 #
 #   tmux new -d -s profiling '<checkout>/experiments/measurements_gpu/profiling_all.sh <checkout>'
 #
-# Each step runs in a throwaway polyis-polyis container on GPU 0 with the checkout at /polyis, the data and cache
+# Each step runs in a throwaway polyis-polyis container on GPU 0, pinned to GPU 0's NUMA node (CPUs and memory), with
+# the checkout at /polyis, the data and cache
 # read-only, and only <data>/polyis-data/profiling (the sweeps' output_root) and a scratch log directory writable.
 # Every sweep resumes (finished configurations are skipped), so rerunning this script continues where it stopped.
 # A failed step is logged with its exit code and the next one still runs; at the end the failed steps are listed and the
@@ -14,6 +15,9 @@
 # CONFIG_DIR (default experiments/configs/profiling, the validation sweeps) picks the sweep configs; the test-split
 # runs of the validation Pareto configurations use CONFIG_DIR=experiments/configs/profiling-test (written by
 # experiments/tools/profiling/make_test_configs.py; their output_root is inside the same writable directory).
+#
+# GPU, CPUSET and MEMS (defaults: ace's GPU 0 and its NUMA node 0) pick the GPU and pin every step's CPUs and memory.
+# Unpinned, the kernel may place a run on the other node, which made decode up to ~30% slower (varying run to run).
 set -uo pipefail
 
 checkout=${1:?usage: profiling_all.sh <checkout path> [datasets...]}
@@ -25,6 +29,10 @@ else
   datasets=(caldot1-y05 caldot2-y05 ams-y05 jnc0 jnc2 jnc6 jnc7)
 fi
 configs=${CONFIG_DIR:-experiments/configs/profiling}
+# The GPU and the NUMA node it is attached to (`nvidia-smi topo -m`): the three must describe the same node.
+gpu=${GPU:-0}
+cpuset=${CPUSET:-0-19,40-59}
+mems=${MEMS:-0}
 data=${DATA_ROOT:-/data/cwkt/data}
 out=$data/polyis-data/profiling
 # One log directory per config directory, so validation and test logs never interleave.
@@ -33,10 +41,11 @@ mkdir -p "$logs" "$data/profiling-script-logs"
 
 # A line in driver.log, echoed to the terminal too.
 log() { echo "$*" | tee -a "$logs/driver.log"; }
+log "== $(date -Is) GPU $gpu, CPUs $cpuset, memory node $mems"
 
 # One step in a throwaway container; tetris's script loggers write under /polyis-cache/LOGS, so that is scratch.
 step() {
-  docker run --rm --gpus device=0 --shm-size 64g --network host -w /polyis \
+  docker run --rm --gpus device="$gpu" --cpuset-cpus "$cpuset" --cpuset-mems "$mems" --shm-size 64g --network host -w /polyis \
     -e POLYIS_DATA=/polyis-data -e POLYIS_CACHE=/polyis-cache \
     -v "$checkout:/polyis" -v "$data/polyis-data:/polyis-data:ro" -v "$out:/polyis-data/profiling" \
     -v "$data/polyis-cache:/polyis-cache:ro" -v "$data/profiling-script-logs:/polyis-cache/LOGS" \
