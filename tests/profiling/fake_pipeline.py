@@ -40,8 +40,13 @@ def fail_setup(stage: str, worker) -> dict:
 
 
 def decode(state: dict, video: str) -> dict:
-    """Begin a video: log it, take a frames slot, start its list of (stage, configuration tag)."""
+    """Begin a video: log it, take a frames slot, start its list of (stage, configuration tag).
+
+    The timing dummy takes dummy_decode_s, so without the decode gate a real video would leave decode first.
+    """
     log(state['log'], 'begin', state['tag'], Path(video).name)
+    if Path(video).name.startswith('timing-dummy'):
+        time.sleep(state['dummy_decode_s'])
     with frames.new_block(state['frames'], (2, 2), 'uint8') as m:
         m.array[:] = 1
     return {'video': video, 'block': m.block, 'seen': [('decode', state['tag'])]}
@@ -71,8 +76,10 @@ def track(state: dict, msg: dict) -> Tracked:
 
 
 def build(log_path: str, delay_by_tracker: dict | None = None, leak: bool = False, fail_on: tuple | None = None,
-          fail_setup_of: str | None = None, extra_stage: str | None = None, fan_out: bool = False):
-    """A build_stages stand-in for run_pipeline: build(cfg, stores) -> stages named as execution's."""
+          fail_setup_of: str | None = None, extra_stage: str | None = None, fan_out: bool = False,
+          dummy_decode_s: float = 0.0):
+    """A build_stages stand-in for run_pipeline: build(cfg, stores) -> stages named as execution's, with the
+    generated configs' workers (2 decode, 1 elsewhere)."""
     delays = delay_by_tracker or {}
 
     def make(cfg, stores) -> list[Stage]:
@@ -82,11 +89,11 @@ def build(log_path: str, delay_by_tracker: dict | None = None, leak: bool = Fals
                 setup = partial(fail_setup, name)
             return Stage(name, setup, process, procs, fan_out=fan_out and name == 'track')
 
-        stages = [stage('decode', decode, 2, frames=stores.frames),
+        stages = [stage('decode', decode, 2, frames=stores.frames, dummy_decode_s=dummy_decode_s),
                   stage('classify', middle, 1, fail_on=fail_on)]
         if cfg.use_prune:
             stages.append(stage('prune', middle, 1, fail_on=fail_on))
-        stages += [stage('pack', pack, 2, frames=stores.frames, leak=leak, fail_on=fail_on),
+        stages += [stage('pack', pack, 1, frames=stores.frames, leak=leak, fail_on=fail_on),
                    stage('detect', middle, 1, fail_on=fail_on),
                    stage('track', track, 1, delay_s=delays.get(cfg.params.tracker, 0.0))]
         if extra_stage is not None:

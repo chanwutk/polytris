@@ -215,9 +215,9 @@ def test_model_stages_set_up_once_per_worker_and_other_stages_once_per_configura
     log = fp.events(log_path)
     setups = [e for e in log if e[0] == 'setup']
     count = {stage: sum(1 for e in setups if e[1] == stage) for stage in {e[1] for e in setups}}
-    # The stand-in's procs: decode 2, classify 1, prune 1, pack 2, detect 1, track 1.
+    # The stand-in's procs: decode 2, every other stage 1.
     n = len(docs)
-    assert count == {'classify': 1, 'detect': 1, 'decode': 2 * n, 'prune': n, 'pack': 2 * n, 'track': n}
+    assert count == {'classify': 1, 'detect': 1, 'decode': 2 * n, 'prune': n, 'pack': n, 'track': n}
     # The single track worker builds every configuration's state before it finishes any video.
     first_done = next(i for i, e in enumerate(log) if e[0] == 'done')
     assert all(i < first_done for i, e in enumerate(log) if e[0] == 'setup' and e[1] == 'track')
@@ -240,6 +240,26 @@ def test_the_next_configuration_is_fed_only_after_the_previous_ones_last_result(
         assert len(begun) == len(done) == 5
         # Nothing of a configuration began before the previous one's last result was logged.
         assert min(begun) > max(done_before)
+
+
+def test_every_configurations_dummy_leaves_decode_first_with_two_decode_workers(tmp_path, videos):
+    # Each dummy decodes 0.5 s, real videos at once: only the gate, re-armed per configuration, keeps the dummy first
+    # (timed_results fails the run otherwise).
+    docs = config_docs(tmp_path, **ONE_PIPELINE)
+    record, entries, log_path = run(tmp_path, videos, docs, dummy_decode_s=0.5)
+    assert [r['id'] for r in record['ran']] == [e.id for e in entries] and record['repeat']['id'] == entries[0].id
+    done = [e for e in fp.events(log_path) if e[0] == 'done']
+    # Every run's first finished video, in order, is its dummy (dummy plus 4 videos per run).
+    assert all(done[k][2] == 'timing-dummy.avi' for k in range(0, len(done), 5))
+
+
+def test_without_rearming_a_later_configurations_real_video_overtakes_its_dummy(tmp_path, videos, monkeypatch):
+    monkeypatch.setattr(sh.DecodeGate, 'rearm', lambda self: None)
+    docs = config_docs(tmp_path, **ONE_PIPELINE)
+    with pytest.raises(RuntimeError, match='overtook'):
+        run(tmp_path, videos, docs, dummy_decode_s=0.5)
+    # The first configuration (gate closed from the start) finished; the second was refused.
+    assert [r['id'] for r in json.loads((tmp_path / 'record.json').read_text())['ran']] == list(docs)[:1]
 
 
 def test_runtime_counts_only_a_configurations_own_dummy_to_its_own_last_result(tmp_path, videos):

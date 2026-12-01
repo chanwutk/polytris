@@ -14,7 +14,9 @@ in a Job naming its configuration, each worker sets up every configuration's sta
 SHARED_SETUP once, shared by all), and each message is processed with its own configuration's state.
 
 Each configuration is timed exactly as execute() times it: its own timing dummy first, then its videos, and only after
-its last result has arrived are the next configuration's fed (the barrier), so runtime_s keeps its definition.  Its
+its last result has arrived are the next configuration's fed (the barrier), so runtime_s keeps its definition.  The
+pipeline's one DecodeGate is re-armed before each configuration, so that configuration's dummy leaves decode first
+too (timed_results fails a configuration whose first result is not its dummy's).  Its
 tracks and summary.json are written as execute() writes them, then its entry is added to the record.  After the last
 one, the first configuration runs again into repeat_out (the drift check).
 
@@ -49,8 +51,8 @@ from typing import Any, Callable, Iterator, NamedTuple
 
 from execution import frames
 from execution.config import Config, ConfigError, load_config
-from execution.main import (VideoInfo, StartupError, check_shm_budget, copy_dummy, create_pools, pool_sizes,
-                            probe_videos, timed_results, write_outputs)
+from execution.main import (DecodeGate, VideoInfo, StartupError, check_shm_budget, copy_dummy, create_pools,
+                            pool_sizes, probe_videos, timed_results, write_outputs)
 from execution.pipeline import PipelineError, Stage, Worker, run
 from execution.stages import Tracked, build_stages
 from profiling.files import write_json_atomically
@@ -198,14 +200,17 @@ def _results_of(stream: Iterator[Job], cid: str, count: int) -> Iterator[Tracked
         yield job.message
 
 
-def run_one(stream: Iterator[Job], feed: queue.Queue, cid: str, dummy: str, videos: list[str],
+def run_one(stream: Iterator[Job], feed: queue.Queue, gate: DecodeGate, cid: str, videos: list[str],
             infos: list[VideoInfo], stores: frames.Stores, out_dir: str) -> tuple[dict, float]:
-    """One configuration, timed as execute() times it; returns its summary and its wall time."""
+    """One configuration, timed as execute() times it (its dummy first); returns its summary and its wall time."""
     start = time.perf_counter()
-    # The dummy first, then every video; the previous configuration has fully come out (the barrier).
-    for video in [dummy, *videos]:
+    # The previous configuration has fully come out (the barrier), so nothing is in flight: close the decode gate
+    # again, or this configuration's first real video could leave decode before its dummy.
+    gate.rearm()
+    # The dummy first, then every video.
+    for video in [gate.dummy, *videos]:
         feed.put(Job(cid, video))
-    runtime_s, results = timed_results(_results_of(stream, cid, len(videos) + 1), dummy, videos)
+    runtime_s, results = timed_results(_results_of(stream, cid, len(videos) + 1), gate.dummy, videos)
     # Every slot is back after each configuration, as after each execute() run; the check takes every slot out of
     # the free queue, so they are put back for the next configuration.
     for pool in (stores.frames, stores.canvases):
@@ -248,7 +253,10 @@ def run_pipeline(entries: list[Entry], videos_dir: str, record_path: str, launch
     try:
         dummy = copy_dummy(tmp, videos)
         stores = create_pools(prefix, pool_sizes(first, infos))
-        stages = shared_stages({cid: build(cfg, stores) for cid, cfg in cfgs.items()})
+        # One decode gate for the pipeline's life, re-armed before each configuration (run_one); it gives every
+        # configuration's build the same gated decode function, as shared_stages requires.
+        gate = DecodeGate(dummy)
+        stages = shared_stages({cid: gate.wrap(build(cfg, stores)) for cid, cfg in cfgs.items()})
         # One input stream for the pipeline's whole life: configurations are fed into it one at a time.
         stream = run(stages, iter(feed.get, END), first.system.queue_maxsize)
         # The warm-up marker comes out once a worker of every stage has finished its setup; a setup that fails
@@ -264,11 +272,11 @@ def run_pipeline(entries: list[Entry], videos_dir: str, record_path: str, launch
         write_json_atomically(record_path, record)
         # Each configuration in plan order, its files written before the next starts.
         for e in entries:
-            summary, wall = run_one(stream, feed, e.id, dummy, videos, infos, stores, e.out)
+            summary, wall = run_one(stream, feed, gate, e.id, videos, infos, stores, e.out)
             record['ran'].append({'id': e.id, 'runtime_s': summary['runtime_s'], 'wall_s': wall})
             write_json_atomically(record_path, record)
         # The drift check: the first configuration again, after every other.
-        summary, wall = run_one(stream, feed, ids[0], dummy, videos, infos, stores, repeat_out)
+        summary, wall = run_one(stream, feed, gate, ids[0], videos, infos, stores, repeat_out)
         before = record['ran'][0]['runtime_s']
         record['repeat'] = {'id': ids[0], 'runtime_s': summary['runtime_s'], 'wall_s': wall,
                             'ratio': summary['runtime_s'] / before if before > 0 else None,

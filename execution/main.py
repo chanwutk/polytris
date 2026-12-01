@@ -232,30 +232,52 @@ class DecodeGate:
     worker that decoded a real video waits for it before handing its result on.  Every later stage has one worker,
     which keeps that order, so the dummy's result arrives first (execute() checks it).  Once set the event stays set,
     so no later video waits.  rearm() clears it for the next dummy of a long-lived pipeline, while nothing is in
-    flight.  Stages built without wrap() (no dummy) run as before.
+    flight; it also starts a new generation, so a previous dummy's timer that fires late cannot open the new round's
+    gate.  Stages built without wrap() (no dummy) run as before.
     """
 
     def __init__(self, dummy: str, delay_s: float = GATE_DELAY_S, wait_s: float = GATE_WAIT_S):
         self.dummy, self.delay_s, self.wait_s = dummy, delay_s, wait_s
-        # A spawn-context event, handed to the decode workers when they start.
-        self.event = mp.get_context('spawn').Event()
+        ctx = mp.get_context('spawn')
+        # A spawn-context event and round counter, handed to the decode workers when they start.
+        self.event = ctx.Event()
+        self.generation = ctx.Value('q', 0)
+        # One gated function per original decode function, so every build wrapped by this gate shares it (profiling's
+        # shared pipelines require each configuration's stage to run the same process).
+        self._gated: dict[Callable, Callable] = {}
 
     def wrap(self, stages: list[Stage]) -> list[Stage]:
         """The stages with decode's process behind the gate; every other stage unchanged."""
-        return [s._replace(process=partial(gated_decode, self.event, self.dummy, self.delay_s, self.wait_s, s.process))
-                if s.name == 'decode' else s for s in stages]
+        return [s._replace(process=self._gated_process(s.process)) if s.name == 'decode' else s for s in stages]
+
+    def _gated_process(self, process: Callable) -> Callable:
+        """The gated version of a decode process, made once per process."""
+        if process not in self._gated:
+            self._gated[process] = partial(gated_decode, self.event, self.generation, self.dummy, self.delay_s,
+                                           self.wait_s, process)
+        return self._gated[process]
 
     def rearm(self) -> None:
-        """Close the gate for the next dummy (only while nothing is in flight)."""
-        self.event.clear()
+        """Close the gate for the next dummy (only while nothing is in flight), in a new generation."""
+        # Under the counter's lock, so a pending timer either opened the old round before this or sees the new one.
+        with self.generation.get_lock():
+            self.generation.value += 1
+            self.event.clear()
 
 
-def gated_decode(event, dummy: str, delay_s: float, wait_s: float, process: Callable, state, video: str):
+def _open_gate(event, generation, round_: int) -> None:
+    """The dummy's timer: open the gate, unless rearm() has started another round since the dummy left decode."""
+    with generation.get_lock():
+        if generation.value == round_:
+            event.set()
+
+
+def gated_decode(event, generation, dummy: str, delay_s: float, wait_s: float, process: Callable, state, video: str):
     """decode's process behind the gate: the dummy's worker opens it, a real video's worker waits for it."""
     decoded = process(state, video)
     if video == dummy:
         # Open the gate a moment after this result is handed on; a daemon thread never keeps the worker alive.
-        timer = threading.Timer(delay_s, event.set)
+        timer = threading.Timer(delay_s, _open_gate, args=(event, generation, generation.value))
         timer.daemon = True
         timer.start()
     elif not event.wait(wait_s):
