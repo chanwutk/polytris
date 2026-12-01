@@ -22,7 +22,7 @@ system:
   queue_maxsize: 2
   stages:
     decode:
-      procs: 1
+      procs: 2
     classify:
       procs: 1
       gpu: 0
