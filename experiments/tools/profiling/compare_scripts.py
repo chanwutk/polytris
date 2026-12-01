@@ -1,7 +1,7 @@
 """
-Check a profiling sweep against the scripts' validation outputs (profiling/PLAN.md 14A, step 7).
+Check a profiling sweep against the scripts' validation outputs (experiments/fanout_profiling/PLAN.md 14A, step 7).
 
-Runs profiling.main on a small grid over a few validation videos into a scratch output_root, with prune's ILP
+Runs experiments.fanout_profiling.main on a small grid over a few validation videos into a scratch output_root, with prune's ILP
 replaced by the scripts' saved 022 grids (a solve stopped by its 0.1 s limit is not unique, so solving would
 make every pruned branch below it incomparable; the ILP is checked by execution's compare_scripts).  Then it
 compares every saved result with the scripts' cache (read only):
@@ -15,7 +15,7 @@ compares every saved result with the scripts' cache (read only):
   060 tracks           byte-identical, and equal up to track-id renaming
   HOTA per video       ours vs tetris.trackeval.evaluate.run_trackeval on the cached 060 tracks, same reference
 
-    python -m experiments.tools.profiling.compare_scripts --config profiling/configs/caldot1-y05.yaml \
+    python -m experiments.tools.profiling.compare_scripts --config experiments/fanout_profiling/configs/caldot1-y05.yaml \
         --videos va00.mp4 va01.mp4 --output-root /polyis-profiling-check --out /polyis-profiling-check/compare.json
 """
 
@@ -30,8 +30,8 @@ import numpy as np
 import yaml
 
 from experiments.tools.execution.compare_scripts import compare_detections, compare_track_lines
-from profiling import main as pmain
-from profiling.config import parse_sweep_config
+from experiments.fanout_profiling import main as pmain
+from experiments.fanout_profiling.config import parse_sweep_config
 from tetris.io import store
 
 # The small grid: sample rates x T_r x (no pruning + 2 tolerances x 2 trackers) x 2 paddings.
@@ -72,7 +72,7 @@ def detection_rows(path: str) -> list[tuple[int, list]]:
 
 
 def script_solve(dataset: str, state: dict, sc, tracker: str, tolerance: float, relevance_threshold: float) -> tuple:
-    """Test-only stand-in for profiling.stages.solve_ilp: the scripts' saved 022 grids for this branch."""
+    """Test-only stand-in for experiments.fanout_profiling.stages.solve_ilp: the scripts' saved 022 grids for this branch."""
     from tetris.utilities import load_pruned_classification_results
     b = sc.branch
     idx, grid = grids(load_pruned_classification_results(dataset, os.path.basename(sc.video), b['tile_size'],
@@ -87,7 +87,7 @@ def script_solve(dataset: str, state: dict, sc, tracker: str, tolerance: float, 
 def script_prune_setup(cfg, worker) -> dict:
     """profiling's prune setup, with the ILP solve swapped for script_solve."""
     from functools import partial
-    from profiling import stages as st
+    from experiments.fanout_profiling import stages as st
     state = st.prune_setup(cfg, worker)
     state['solve'] = partial(script_solve, cfg.dataset)
     return state
@@ -96,25 +96,22 @@ def script_prune_setup(cfg, worker) -> dict:
 def build_with_script_prune(cfg, prefix, completion) -> list:
     """profiling's stages with prune's solve reading the scripts' grids (fan-out and labels unchanged)."""
     from functools import partial
-    from profiling import stages as st
+    from experiments.fanout_profiling import stages as st
     return [s._replace(setup=partial(script_prune_setup, cfg)) if s.name == 'prune' else s
             for s in st.build_stages(cfg, prefix, completion)]
 
 
 def hota_from_cache(cache_execution: str, video: str, tracks_param: str, reference_file: str, scratch: str) -> np.ndarray:
-    """tetris.trackeval.evaluate.run_trackeval on the scripts' cached tracks for one video."""
-    from tetris.trackeval.evaluate import build_metric_objects, run_trackeval
+    """The scripts' cached tracks for one video, scored as the sweeps score theirs (profiling.evaluate)."""
+    from profiling.evaluate import trackeval_sequences
     track_dir = os.path.join(scratch, 'cached', tracks_param)
     os.makedirs(os.path.join(track_dir, video), exist_ok=True)
     src = os.path.join(cache_execution, video, '060_uncompressed_tracks', tracks_param, 'tracking.jsonl')
     dst = os.path.join(track_dir, video, 'tracking.jsonl')
     if not os.path.exists(dst):
         os.symlink(src, dst)
-    results = run_trackeval({'output_fol': os.path.join(scratch, 'te'), 'output_sub_fol': 'x', 'input_gt': reference_file,
-                             'input_track': 'tracking.jsonl', 'skip': 1, 'tracker': 'x', 'seq_list': [video],
-                             'input_dir': track_dir, 'input_gt_dir': cache_execution, 'input_track_dir': track_dir},
-                            build_metric_objects(['HOTA']), os.path.join(scratch, 'te'), 1)
-    return np.asarray(results[video]['vehicle']['HOTA']['HOTA'], dtype=float)
+    results = trackeval_sequences(track_dir, [video], cache_execution, reference_file, os.path.join(scratch, 'te'))
+    return np.asarray(results[video]['HOTA']['HOTA'], dtype=float)
 
 
 def main_cli() -> None:
@@ -135,9 +132,43 @@ def main_cli() -> None:
     print(json.dumps(report['totals'], indent=1))
 
 
-def compare_with_scripts(output_root: str, ds: str, cache_root: str, reference_file: str) -> dict:
+def fanout_hota(output_root: str, ds: str) -> dict:
+    """(video file, tracks directory name) -> HOTA array, from the fan-out sweep's records.jsonl."""
+    from experiments.fanout_profiling.messages import Branch
+    out = {}
+    for line in open(os.path.join(output_root, ds, 'profiling', 'records.jsonl')):
+        r = json.loads(line)
+        b = Branch(tuple(r['branch'].items()))
+        param = b.param_str('sample_rate', 'mistrack_tolerance', 'relevance_threshold', 'tile_padding', 'canvas_scale',
+                            'tracker')
+        out[(r['video'], param)] = np.asarray(r['metrics']['HOTA']['HOTA'], dtype=float)
+    return out
+
+
+def profiling_hota(output_root: str, ds: str) -> dict:
+    """(video file, tracks directory name) -> HOTA array, from the profiling sweep's evaluation.json files.
+
+    A configuration's id is its tracks directory name, so each run's scores key directly.
+    """
+    runs = os.path.join(output_root, ds, 'profiling', 'runs')
+    out = {}
+    for run_id in os.listdir(runs):
+        path = os.path.join(runs, run_id, 'evaluation.json')
+        if not os.path.exists(path):
+            continue
+        for video, metrics in json.load(open(path)).items():
+            out[(video, run_id)] = np.asarray(metrics['HOTA']['HOTA'], dtype=float)
+    return out
+
+
+def compare_with_scripts(output_root: str, ds: str, cache_root: str, reference_file: str,
+                         ours_hota: dict | None = None) -> dict:
     """Every result a sweep saved under output_root vs the scripts' outputs under cache_root: per-stage rows and
-    totals ({'stages': ..., 'totals': ...}).  Shared by this CLI and experiments/tests/integration."""
+    totals ({'stages': ..., 'totals': ...}).  Shared by this CLI and experiments/tests/integration.
+
+    ours_hota maps (video file, tracks directory name) to the sweep's per-video HOTA array; by default it is read
+    from the fan-out sweep's records.jsonl (the profiling sweep passes profiling_hota(output_root, ds)).
+    """
     ours_ex = os.path.join(output_root, ds, 'execution')
     cache_ex = os.path.join(cache_root, ds, 'execution')
     report: dict = {'stages': {}}
@@ -179,14 +210,8 @@ def compare_with_scripts(output_root: str, ds: str, cache_root: str, reference_f
     report['stages']['050_uncompressed_detections'] = rows
 
     # 060 tracks and per-video HOTA.
-    records = [json.loads(l) for l in open(os.path.join(output_root, ds, 'profiling', 'records.jsonl'))]
-    ours_hota = {}
-    from profiling.messages import Branch
-    for r in records:
-        b = Branch(tuple(r['branch'].items()))
-        param = b.param_str('sample_rate', 'mistrack_tolerance', 'relevance_threshold', 'tile_padding', 'canvas_scale',
-                            'tracker')
-        ours_hota[(r['video'], param)] = np.asarray(r['metrics']['HOTA']['HOTA'], dtype=float)
+    if ours_hota is None:
+        ours_hota = fanout_hota(output_root, ds)
     rows = []
     scratch = os.path.join(output_root, 'hota-scratch')
     for ours in sorted(glob.glob(os.path.join(ours_ex, '*', '060_uncompressed_tracks', '*', 'tracking.jsonl'))):

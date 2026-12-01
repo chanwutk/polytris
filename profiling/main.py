@@ -1,183 +1,187 @@
 #!/usr/local/bin/python
 """
-Run a profiling sweep: every configuration of a dataset's validation split in one pipeline
-(profiling/PLAN.md "Shape", step 5).
+Run a profiling sweep: every configuration of a dataset's split, one at a time, each as a whole execution run
+(profiling/README.md).
 
-    python -m profiling.main --config profiling/configs/<dataset>.yaml
+    python -m profiling.main --config <sweep yaml> [--save]
 
-Writes, under <output_root>/<dataset>/:
-  execution/...                    every non-pixel result, in the scripts' formats and paths (the savers)
-  profiling/records.jsonl          one line per (configuration, video): branch, stage timings, TrackEval result
-  profiling/run.json               the run's summary (videos, configurations, wall clock, config path)
+For each configuration that runs (dedup_pruning leaves out duplicates), `python -m execution.main` runs over every
+video of the split, so runtime_s is execution's own end-to-end measurement, timing dummy included.  Under
+<output_root>/<dataset>/profiling/:
 
-Refuses to start if <output_root>/<dataset> already exists, so an earlier sweep is never overwritten.
-Main admits at most system.max_videos_in_flight videos; a video leaves when all its results have arrived.
+  sweep.json                 the sweep document and its hash; a different sweep is refused in the same output
+  runs/<id>/config.yaml      the configuration's execution config
+  runs/<id>/tracks/          execution's --out: <video stem>.jsonl per video and summary.json
+  runs/<id>/stdout.log, stderr.log
+  runs/<id>/result.json      written last: parameters, runtime_s, frames, video files, saved, duplicate_of
+  runs/<id>/error.txt        instead of result.json when the run failed (exit code and the end of stderr)
+
+A rerun skips configurations that have result.json, cleans and retries the rest, and copies each finished
+configuration's result to its duplicates (duplicate_of names it; their runtime is the one measured for it).
+--save passes --save <output_root>/<dataset> to execution (every stage's non-pixel outputs, cache-shaped); such
+runs are marked saved, since saving shares the machine with the timed run.  Evaluation and Pareto selection are
+separate steps (profiling.evaluate, profiling.aggregate).  Exit code 1 when any configuration failed.
 """
 
 import argparse
 import json
-import multiprocessing as mp
 import os
+import shutil
+import subprocess
 import sys
-import threading
 import time
-from collections import Counter
-from typing import Callable, Iterator
+from pathlib import Path
+from typing import Callable
 
-import numpy as np
+import yaml
 
-from execution import frames
 from execution.config import ConfigError
-from execution.main import StartupError, VideoInfo, list_videos, probe
-from execution.operators import frame_selection
-from execution.pipeline import Stage, run
-from profiling import stages as st
-from profiling.completion import VideoCompletion
-from profiling.config import SweepConfig, load_sweep_config
-from profiling.messages import Evaluated
-from tetris.io import store
+from execution.main import StartupError, list_videos
+from profiling.config import Configuration, SweepConfig, configurations, load_sweep_config, sweep_hash
+from profiling.evaluate import missing_references
+from profiling.reduction import duplicates
 
-SHM_DIR = '/dev/shm'
+REPO = Path(__file__).resolve().parents[1]
+# How much of a failed run's stderr goes into error.txt.
+STDERR_TAIL_CHARS = 20000
+
+# Runs one execution: (config path, videos dir, out dir, save root or None, log dir) -> exit code.
+Runner = Callable[[str, str, str, str | None, str], int]
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description='Run a pipeline-parallel profiling sweep over a validation split.')
+    parser = argparse.ArgumentParser(description='Run a profiling sweep: every configuration as one execution run.')
     parser.add_argument('--config', required=True)
+    parser.add_argument('--save', action='store_true')
     return parser.parse_args()
+
+
+def run_execution(config_path: str, videos_dir: str, out_dir: str, save_root: str | None, log_dir: str,
+                  module: str = 'execution.main') -> int:
+    """`python -m execution.main` in a fresh interpreter from the repo root; stdout and stderr go to log files.
+
+    module replaces execution.main only in tests (a stand-in with the same command line).
+    """
+    command = [sys.executable, '-m', module, '--config', config_path, '--videos', videos_dir, '--out', out_dir]
+    if save_root is not None:
+        command += ['--save', save_root]
+    with open(os.path.join(log_dir, 'stdout.log'), 'w') as out, open(os.path.join(log_dir, 'stderr.log'), 'w') as err:
+        return subprocess.run(command, cwd=REPO, stdout=out, stderr=err).returncode
 
 
 def videos_dir(cfg: SweepConfig) -> str:
     """The split's videos (the repo's dataset layout)."""
+    # Imported here: tetris.io.store reads the repo config on import.
+    from tetris.io import store
     return str(store.dataset(cfg.dataset, cfg.videoset))
 
 
-def check_references(cfg: SweepConfig, videos: list[str]) -> None:
-    """Every video needs its reference tracks, or evaluation would fail mid-run."""
-    missing = [v for v in videos if not os.path.exists(
-        os.path.join(cfg.evaluation.reference_dir, os.path.basename(v), cfg.evaluation.reference_file))]
-    if missing:
-        raise StartupError(f'reference tracks missing for {len(missing)} videos, e.g. '
-                           f'{os.path.join(cfg.evaluation.reference_dir, os.path.basename(missing[0]), cfg.evaluation.reference_file)}')
+def write_json_atomically(path: str, value) -> None:
+    """Write to a temporary file and rename, so result.json exists only when complete."""
+    tmp = path + '.tmp'
+    with open(tmp, 'w') as f:
+        json.dump(value, f, indent=2)
+    os.replace(tmp, path)
 
 
-def worst_case_shm_bytes(cfg: SweepConfig, infos: list[VideoInfo]) -> int:
-    """Frames blocks of every admitted video, plus every canvases block that can exist at once.
-
-    A canvases block lives from pack until detect frees it.  Pack creates all of an input's outputs before
-    sending them, so each pack worker can hold paddings x scales blocks, plus the queue into detect and one
-    per detect worker.
-    """
-    s = cfg.system.stages
-    frames_max = max(i.frame_count * i.height * i.width * 3 for i in infos)
-    per_input = len(cfg.params.tile_paddings) * len(cfg.params.canvas_scales)
-    canvas_holders = s['pack'].procs * per_input + cfg.system.queue_maxsize + s['detect'].procs
-    # shortcut: at most one collage per sampled frame at the densest sample rate; count collages if the
-    # check trips unexpectedly.
-    ts, densest, scale = cfg.params.tile_size, min(cfg.params.sample_rates), max(cfg.params.canvas_scales)
-    canvases_max = max(len(frame_selection(i.frame_count, densest)[0])
-                       * max(1, int(round(i.height // ts * scale))) * ts * max(1, int(round(i.width // ts * scale))) * ts * 3
-                       for i in infos)
-    return cfg.system.max_videos_in_flight * frames_max + canvas_holders * canvases_max
+def claim_output(cfg: SweepConfig) -> None:
+    """Create the sweep's directory, or accept it when it holds the same sweep (a resume); refuse otherwise."""
+    path = os.path.join(cfg.profiling_dir, 'sweep.json')
+    digest = sweep_hash(cfg)
+    if os.path.exists(path):
+        recorded = json.load(open(path))['hash']
+        if recorded != digest:
+            raise StartupError(f'{cfg.profiling_dir} holds a different sweep (hash {recorded[:12]}, this one '
+                               f'{digest[:12]}); choose another output_root so its results are kept')
+        return
+    os.makedirs(os.path.join(cfg.profiling_dir, 'runs'), exist_ok=True)
+    write_json_atomically(path, {'hash': digest, 'sweep': cfg.raw})
 
 
-def check_shm(cfg: SweepConfig, infos: list[VideoInfo], shm_dir: str = SHM_DIR) -> None:
-    worst = worst_case_shm_bytes(cfg, infos)
-    stat = os.statvfs(shm_dir)
-    free = stat.f_bavail * stat.f_frsize
-    if worst > free:
-        raise StartupError(f'worst-case shared memory {worst / 2**30:.1f} GiB exceeds {free / 2**30:.1f} GiB free in '
-                           f'{shm_dir}; lower system.max_videos_in_flight, queue_maxsize, or pack/detect procs')
-
-
-def to_json(value):
-    """TrackEval results hold numpy arrays and scalars; JSON gets lists and Python numbers."""
-    if isinstance(value, np.ndarray):
-        return value.tolist()
-    if isinstance(value, (np.floating, np.integer)):
-        return value.item()
-    if isinstance(value, dict):
-        return {k: to_json(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [to_json(v) for v in value]
-    return value
-
-
-def record_of(result: Evaluated) -> dict:
-    """One records.jsonl line."""
-    return {'video': os.path.basename(result.video), 'branch': result.branch.as_dict(),
-            'timings': [t._asdict() for t in result.timings], 'metrics': to_json(result.metrics)}
-
-
-def admitted(videos: list[str], slots: threading.Semaphore, stopped: threading.Event) -> Iterator[str]:
-    """Yield videos one at a time, each only once a slot is free (slots are returned as videos finish)."""
-    for v in videos:
-        while not slots.acquire(timeout=0.5):
-            if stopped.is_set():
-                return
-        yield v
-
-
-def execute(cfg: SweepConfig, config_path: str = '',
-            build: Callable[[SweepConfig, str, VideoCompletion], list[Stage]] = st.build_stages,
-            videos: list[str] | None = None) -> dict:
-    """Validate, run the sweep, write records; returns the run summary."""
-    # Wall clock covers the whole sweep: startup checks, video probing, workers, and every result.
+def run_configuration(cfg: SweepConfig, c: Configuration, videos: str, video_files: list[str], save: bool,
+                      runner: Runner) -> str | None:
+    """Run one configuration into a clean runs/<id>/; returns None on success or the error text."""
+    run_dir = os.path.join(cfg.profiling_dir, 'runs', c.id)
+    # A directory without result.json is a crashed or failed attempt: start it over.
+    shutil.rmtree(run_dir, ignore_errors=True)
+    os.makedirs(run_dir)
+    config_path = os.path.join(run_dir, 'config.yaml')
+    with open(config_path, 'w') as f:
+        yaml.safe_dump(c.execution, f, sort_keys=False)
+    tracks = os.path.join(run_dir, 'tracks')
     start = time.time()
-    dataset_root = os.path.join(cfg.output_root, cfg.dataset)
-    if os.path.exists(dataset_root):
-        raise StartupError(f'{dataset_root} already exists; choose another output_root so an earlier sweep is kept')
-    videos = videos if videos is not None else list_videos(videos_dir(cfg))
-    infos = [probe(v) for v in videos]
-    check_references(cfg, videos)
-    check_shm(cfg, infos)
-    out_dir = os.path.join(dataset_root, 'profiling')
-    os.makedirs(out_dir)
-
-    expected = st.expected_results(cfg)
-    prefix = frames.new_prefix()
-    slots, stopped = threading.Semaphore(cfg.system.max_videos_in_flight), threading.Event()
-    received: Counter = Counter()
-    manager = mp.get_context('spawn').Manager()
-    try:
-        completion = VideoCompletion(manager)
-        with open(os.path.join(out_dir, 'records.jsonl'), 'w') as records:
-            for result in run(build(cfg, prefix, completion), admitted(videos, slots, stopped),
-                              cfg.system.queue_maxsize, shm_prefix=prefix,
-                              save_queue_maxsize=cfg.system.save_queue_maxsize):
-                records.write(json.dumps(record_of(result)) + '\n')
-                received[result.video] += 1
-                # A video whose every configuration has arrived frees its admission slot.
-                if received[result.video] == expected:
-                    slots.release()
-        pending = completion.pending()
-    finally:
-        stopped.set()
-        manager.shutdown()
+    code = runner(config_path, videos, tracks, cfg.save_root if save else None, run_dir)
     wall = time.time() - start
-    short = {os.path.basename(v): received[v] for v in videos if received[v] != expected}
-    if short or pending:
-        raise RuntimeError(f'incomplete sweep: results per video {short} (expected {expected}); '
-                           f'pack inputs still pending {pending}')
-    summary = {'config': config_path, 'dataset': cfg.dataset, 'videoset': cfg.videoset, 'videos': len(videos),
-               'configurations': expected, 'records': sum(received.values()), 'wall_s': wall,
-               # The aggregator expands tolerance groups only if this run merged them.
-               'reduce_search_space': cfg.params.reduce_search_space,
-               'frames': sum(i.frame_count for i in infos),
-               'video_frames': {os.path.basename(i.path): i.frame_count for i in infos}}
-    with open(os.path.join(out_dir, 'run.json'), 'w') as f:
-        json.dump(summary, f, indent=2)
-    return summary
+    summary_path = os.path.join(tracks, 'summary.json')
+    if code != 0 or not os.path.exists(summary_path):
+        stderr_path = os.path.join(run_dir, 'stderr.log')
+        tail = open(stderr_path).read()[-STDERR_TAIL_CHARS:] if os.path.exists(stderr_path) else ''
+        error = f'execution exited with {code}' + ('' if os.path.exists(summary_path) else ' and wrote no summary.json')
+        with open(os.path.join(run_dir, 'error.txt'), 'w') as f:
+            f.write(f'{error}\n\n{tail}')
+        return error
+    summary = json.load(open(summary_path))
+    write_json_atomically(os.path.join(run_dir, 'result.json'), {
+        'id': c.id, 'params': c.params, 'runtime_s': summary['runtime_s'], 'frames': summary['frames'],
+        'videos': summary['videos'], 'video_files': video_files, 'saved': summary['saved'], 'duplicate_of': None,
+        # Process wall clock (startup, model loading, the timed run, writing); not the measured runtime.
+        'wall_s': wall,
+    })
+    return None
+
+
+def copy_to_duplicate(cfg: SweepConfig, c: Configuration, source_id: str) -> bool:
+    """Write a duplicate's result.json from the configuration that ran for it; False when that has no result yet."""
+    source = os.path.join(cfg.profiling_dir, 'runs', source_id, 'result.json')
+    if not os.path.exists(source):
+        return False
+    run_dir = os.path.join(cfg.profiling_dir, 'runs', c.id)
+    os.makedirs(run_dir, exist_ok=True)
+    result = json.load(open(source))
+    write_json_atomically(os.path.join(run_dir, 'result.json'),
+                          {**result, 'id': c.id, 'params': c.params, 'duplicate_of': source_id})
+    return True
+
+
+def sweep(cfg: SweepConfig, save: bool = False, runner: Runner = run_execution, videos: str | None = None) -> dict:
+    """Run every pending configuration; returns the sweep's summary (failed lists configuration ids)."""
+    videos = videos if videos is not None else videos_dir(cfg)
+    video_files = [os.path.basename(v) for v in list_videos(videos)]
+    # Every video needs its reference tracks, or the evaluation step would fail after hours of runs.
+    missing = missing_references(cfg.evaluation.reference_dir, cfg.evaluation.reference_file, video_files)
+    if missing:
+        raise StartupError(f'reference tracks missing for {len(missing)} videos, e.g. {missing[0]}')
+    claim_output(cfg)
+    configs = configurations(cfg)
+    dup = duplicates(cfg, configs)
+    ran, skipped, failed = 0, 0, []
+    for c in configs:
+        if c.id in dup:
+            continue
+        if os.path.exists(os.path.join(cfg.profiling_dir, 'runs', c.id, 'result.json')):
+            skipped += 1
+            continue
+        error = run_configuration(cfg, c, videos, video_files, save, runner)
+        ran += 1
+        if error is not None:
+            failed.append(c.id)
+            print(f'{c.id}: {error}', file=sys.stderr, flush=True)
+    # Duplicates follow the configuration that ran for them (a failed one leaves its duplicates pending).
+    copied = sum(copy_to_duplicate(cfg, c, dup[c.id]) for c in configs if c.id in dup
+                 and not os.path.exists(os.path.join(cfg.profiling_dir, 'runs', c.id, 'result.json')))
+    return {'configurations': len(configs), 'duplicates': len(dup), 'ran': ran, 'skipped': skipped,
+            'duplicates_copied': copied, 'failed': failed}
 
 
 def main() -> int:
     args = parse_args()
     try:
-        summary = execute(load_sweep_config(args.config), args.config)
+        summary = sweep(load_sweep_config(args.config), save=args.save)
     except (StartupError, ConfigError) as e:
         print(f'error: {e}', file=sys.stderr)
         return 2
     print(json.dumps(summary))
-    return 0
+    return 1 if summary['failed'] else 0
 
 
 if __name__ == '__main__':
