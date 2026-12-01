@@ -16,7 +16,8 @@ SHARED_SETUP once, shared by all), and each message is processed with its own co
 Each configuration is timed exactly as execute() times it: its own timing dummy first, then its videos, and only after
 its last result has arrived are the next configuration's fed (the barrier), so runtime_s keeps its definition.  The
 pipeline's one DecodeGate is re-armed before each configuration, so that configuration's dummy leaves decode first
-too (it is opened once for the warm-up marker, which is no video) (timed_results fails a configuration whose first result is not its dummy's).  Its
+too (timed_results fails a configuration whose first result is not its dummy's); it is opened once, for the warm-up
+marker, which is no video.  Its
 tracks and summary.json are written as execute() writes them, then its entry is added to the record.  After the last
 one, the first configuration runs again into repeat_out (the drift check).
 
