@@ -10,31 +10,13 @@ grids, index maps and offsets, detections in order, byte-identical tracks, and p
 """
 
 import json
-from pathlib import Path
-
 import pytest
-import yaml
 
 from experiments.tests.integration import harness
 
 # The fan-out equivalence test's grid: 2 sample rates x 2 T_r x (no pruning + 2 tolerances x 2 trackers) x 2 paddings.
 GRID = {'sample_rates': [1, 4], 'relevance_thresholds': [0.25, 0.5], 'mistrack_tolerances': [None, 0.4, 0.8],
         'tile_paddings': ['none', 'tr'], 'canvas_scales': [1.0], 'trackers': ['sortcython', 'bytetrackcython']}
-
-
-def sweep_config(tree: harness.Tree, path: Path, output_root: Path) -> Path:
-    """The dataset's generated sweep config with the test's grid, the scratch cache, and its own output root."""
-    from experiments.tools.profiling.make_configs import sweep_config as generated
-    grid = yaml.safe_load((harness.REPO / 'configs' / 'global.yaml').read_text())['EXEC']
-    detectors = yaml.safe_load((harness.REPO / 'configs' / 'detectors.yaml').read_text())
-    raw = yaml.safe_dump(generated(tree.dataset, grid, detectors), sort_keys=False)
-    # Artifacts and the reference tracks live in the scratch cache.
-    config = yaml.safe_load(raw.replace('/polyis-cache/', f'{tree.cache}/'))
-    config['output_root'] = str(output_root)
-    # Every tolerance runs (no dedup), so each script output has its own counterpart.
-    config['params'].update(GRID, dedup_pruning=False)
-    path.write_text(yaml.safe_dump(config, sort_keys=False))
-    return path
 
 
 @pytest.mark.integration
@@ -45,7 +27,7 @@ def test_profiling_sweep_matches_the_scripts(dataset, tmp_path):
     output_root = tmp_path / 'profiling-out'
     # The reference tracks the evaluation step scores against.
     harness.reference(tree)
-    config = str(sweep_config(tree, tmp_path / 'sweep.yaml', output_root))
+    config = str(harness.sweep_config(tree, tmp_path / 'sweep.yaml', output_root, GRID))
     # The sweep first, saving every stage; then its evaluation step.
     tree.run('-m', 'profiling.main', '--config', config, '--save')
     tree.run('-m', 'profiling.evaluate', '--config', config, '--procs', '4')

@@ -30,7 +30,7 @@ def result(cfg, run_id) -> dict:
 def test_every_non_duplicate_configuration_runs_once_with_its_own_config(tmp_path):
     cfg, videos = setup(tmp_path)
     runner = FakeRunner()
-    summary = pm.sweep(cfg, runner=runner, videos=videos)
+    summary = pm.sweep(cfg, isolated=True, runner=runner, videos=videos)
     assert summary == {'configurations': 16, 'duplicates': 2, 'ran': 14, 'skipped': 0, 'duplicates_copied': 2,
                        'failed': []}
     ran = {c['id'] for c in runner.calls}
@@ -44,7 +44,7 @@ def test_every_non_duplicate_configuration_runs_once_with_its_own_config(tmp_pat
 
 def test_result_records_execution_runtime_and_the_video_files(tmp_path):
     cfg, videos = setup(tmp_path)
-    pm.sweep(cfg, runner=FakeRunner(runtime_s=4.25), videos=videos)
+    pm.sweep(cfg, isolated=True, runner=FakeRunner(runtime_s=4.25), videos=videos)
     r = result(cfg, 'C_60_1_040_r050_none_s100_sortcython')
     assert r['runtime_s'] == 4.25 and r['frames'] == 20 and r['videos'] == 2
     assert r['video_files'] == ['va00.mp4', 'va01.mp4'] and r['saved'] is False and r['duplicate_of'] is None
@@ -53,7 +53,7 @@ def test_result_records_execution_runtime_and_the_video_files(tmp_path):
 
 def test_duplicates_copy_their_representatives_result(tmp_path):
     cfg, videos = setup(tmp_path)
-    pm.sweep(cfg, runner=FakeRunner(), videos=videos)
+    pm.sweep(cfg, isolated=True, runner=FakeRunner(), videos=videos)
     for dup, rep in DUPLICATES.items():
         d, r = result(cfg, dup), result(cfg, rep)
         assert d['duplicate_of'] == rep and d['id'] == dup and d['params']['mistrack_tolerance'] == 0.8
@@ -64,7 +64,7 @@ def test_duplicates_copy_their_representatives_result(tmp_path):
 
 def test_without_dedup_every_configuration_runs(tmp_path):
     cfg, videos = setup(tmp_path, dedup_pruning=False)
-    summary = pm.sweep(cfg, runner=FakeRunner(), videos=videos)
+    summary = pm.sweep(cfg, isolated=True, runner=FakeRunner(), videos=videos)
     assert summary['ran'] == 16 and summary['duplicates'] == 0
 
 
@@ -72,7 +72,7 @@ def test_a_selection_runs_only_its_configurations_with_dedup_among_them(tmp_path
     selected = ['C_60_1_r050_none_s100_sortcython', *DUPLICATES, *DUPLICATES.values()]
     cfg = parse_sweep_config({**sweep_doc(tmp_path), 'configurations': selected})
     runner = FakeRunner()
-    summary = pm.sweep(cfg, runner=runner, videos=videos_with_references(tmp_path))
+    summary = pm.sweep(cfg, isolated=True, runner=runner, videos=videos_with_references(tmp_path))
     assert summary == {'configurations': 5, 'duplicates': 2, 'ran': 3, 'skipped': 0, 'duplicates_copied': 2,
                        'failed': []}
     assert sorted(c['id'] for c in runner.calls) == sorted(['C_60_1_r050_none_s100_sortcython', *DUPLICATES.values()])
@@ -90,16 +90,16 @@ def test_save_passes_cache_shaped_root_and_marks_results(tmp_path):
 
 def test_a_rerun_skips_finished_configurations(tmp_path):
     cfg, videos = setup(tmp_path)
-    pm.sweep(cfg, runner=FakeRunner(), videos=videos)
+    pm.sweep(cfg, isolated=True, runner=FakeRunner(), videos=videos)
     runner = FakeRunner()
-    summary = pm.sweep(cfg, runner=runner, videos=videos)
+    summary = pm.sweep(cfg, isolated=True, runner=runner, videos=videos)
     assert runner.calls == [] and summary['skipped'] == 14 and summary['ran'] == 0 and summary['duplicates_copied'] == 0
 
 
 def test_failures_are_recorded_the_sweep_continues_and_a_rerun_retries_them(tmp_path):
     cfg, videos = setup(tmp_path)
     bad = 'C_60_4_060_r050_none_s100_sortcython'
-    summary = pm.sweep(cfg, runner=FakeRunner(fail={bad}), videos=videos)
+    summary = pm.sweep(cfg, isolated=True, runner=FakeRunner(fail={bad}), videos=videos)
     assert summary['failed'] == [bad] and summary['ran'] == 14
     run = Path(cfg.profiling_dir, 'runs', bad)
     error = (run / 'error.txt').read_text()
@@ -108,7 +108,7 @@ def test_failures_are_recorded_the_sweep_continues_and_a_rerun_retries_them(tmp_
     assert not Path(cfg.profiling_dir, 'runs', 'C_60_4_080_r050_none_s100_sortcython', 'result.json').exists()
     # The rerun cleans the failed directory, runs only it, then fills its duplicate.
     runner = FakeRunner()
-    summary = pm.sweep(cfg, runner=runner, videos=videos)
+    summary = pm.sweep(cfg, isolated=True, runner=runner, videos=videos)
     assert [c['id'] for c in runner.calls] == [bad] and summary['failed'] == [] and summary['duplicates_copied'] == 1
     assert not (run / 'error.txt').exists()
     assert result(cfg, 'C_60_4_080_r050_none_s100_sortcython')['duplicate_of'] == bad
@@ -121,23 +121,23 @@ def test_a_crashed_attempt_without_result_is_started_over(tmp_path):
     (run / 'leftover.txt').write_text('from a killed run')
     # The sweep must first be claimed by the same document; claim it as a previous sweep would have.
     pm.claim_output(cfg)
-    pm.sweep(cfg, runner=FakeRunner(), videos=videos)
+    pm.sweep(cfg, isolated=True, runner=FakeRunner(), videos=videos)
     assert not (run / 'leftover.txt').exists() and (run / 'result.json').exists()
 
 
 def test_a_zero_exit_without_summary_is_a_failure(tmp_path):
     cfg, videos = setup(tmp_path, sample_rates=[1], mistrack_tolerances=[None], trackers=['sortcython'])
-    summary = pm.sweep(cfg, runner=lambda config, v, out, save, log: 0, videos=videos)
+    summary = pm.sweep(cfg, isolated=True, runner=lambda config, v, out, save, log: 0, videos=videos)
     assert summary['failed'] == ['C_60_1_r050_none_s100_sortcython']
     assert 'no summary.json' in Path(cfg.profiling_dir, 'runs', summary['failed'][0], 'error.txt').read_text()
 
 
 def test_a_different_sweep_is_refused_in_the_same_output(tmp_path):
     cfg, videos = setup(tmp_path)
-    pm.sweep(cfg, runner=FakeRunner(), videos=videos)
+    pm.sweep(cfg, isolated=True, runner=FakeRunner(), videos=videos)
     other = parse_sweep_config(sweep_doc(tmp_path, sample_rates=[1]))
     with pytest.raises(StartupError, match='different sweep'):
-        pm.sweep(other, runner=FakeRunner(), videos=videos)
+        pm.sweep(other, isolated=True, runner=FakeRunner(), videos=videos)
     recorded = json.loads(Path(cfg.profiling_dir, 'sweep.json').read_text())
     assert recorded['sweep'] == cfg.raw
 
@@ -147,7 +147,7 @@ def test_missing_references_stop_the_sweep_before_anything_runs(tmp_path):
     os.remove(Path(cfg.evaluation.reference_dir, 'va01.mp4', '002_naive', 'tracking.jsonl'))
     runner = FakeRunner()
     with pytest.raises(StartupError, match='reference tracks missing for 1 videos'):
-        pm.sweep(cfg, runner=runner, videos=videos)
+        pm.sweep(cfg, isolated=True, runner=runner, videos=videos)
     assert runner.calls == [] and not os.path.exists(cfg.profiling_dir)
 
 

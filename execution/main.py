@@ -24,7 +24,7 @@ import tempfile
 import time
 from collections import Counter
 from pathlib import Path
-from typing import Callable, NamedTuple
+from typing import Callable, Iterable, NamedTuple
 
 import cv2
 
@@ -154,6 +154,59 @@ def check_shm_budget(cfg: Config, infos: list[VideoInfo], shm_dir: str = SHM_DIR
             f'lower system.queue_maxsize or stage procs, or raise shm_size')
 
 
+def probe_videos(videos_dir: str) -> tuple[list[str], list[VideoInfo]]:
+    """The directory's videos, sorted, and each one's checked metadata."""
+    videos = list_videos(videos_dir)
+    return videos, [probe(v) for v in videos]
+
+
+def copy_dummy(tmp: str, videos: list[str]) -> str:
+    """The timing dummy: the last video under another path in tmp, so the pipeline treats it as any other video."""
+    dummy = os.path.join(tmp, 'timing-dummy' + Path(videos[-1]).suffix)
+    shutil.copyfile(videos[-1], dummy)
+    return dummy
+
+
+def create_pools(prefix: str, sizes: tuple[PoolSize, PoolSize]) -> frames.Stores:
+    """The frames and canvases pools, every page allocated, before anything is timed."""
+    frames_size, canvases_size = sizes
+    return frames.Stores(frames.create_pool(prefix, 'frames', *frames_size),
+                         frames.create_pool(prefix, 'canvases', *canvases_size))
+
+
+def timed_results(results: Iterable[Tracked], dummy: str, videos: list[str]) -> tuple[float, dict[str, Tracked]]:
+    """Time a run from its results: (last arrival minus the dummy's, each real video's result).
+
+    results yields the dummy's result and every video's, in arrival order; the dummy is fed first, so its arrival
+    starts the clock and N real videos span N intervals.
+    """
+    arrivals: list[float] = []
+    out: dict[str, Tracked] = {}
+    for result in results:
+        arrivals.append(time.perf_counter())
+        if result.video != dummy:
+            out[result.video] = result
+    # Every video must come back exactly once (the engine guarantees it; check before writing anything).
+    if sorted(out) != videos or len(arrivals) != len(videos) + 1:
+        raise RuntimeError(f'expected {len(videos)} results plus the dummy, got {len(arrivals)} '
+                           f'covering {len(out)} videos')
+    return arrivals[-1] - arrivals[0], out
+
+
+def write_outputs(out_dir: str, results: dict[str, Tracked], infos: list[VideoInfo], runtime_s: float,
+                  saved: bool) -> dict:
+    """Each video's tracks, then summary.json (the contract callers read, so written last); returns the summary."""
+    os.makedirs(out_dir, exist_ok=True)
+    for video, result in results.items():
+        save_tracking_results(result.frame_tracks, os.path.join(out_dir, Path(video).stem + '.jsonl'))
+    summary = {'videos': len(infos), 'runtime_s': runtime_s,
+               'frames': sum(i.frame_count for i in infos), 'saved': saved,
+               'video_frames': {Path(i.path).stem: i.frame_count for i in infos}}
+    with open(os.path.join(out_dir, 'summary.json'), 'w') as f:
+        json.dump(summary, f, indent=2)
+    return summary
+
+
 def execute(cfg: Config, videos_dir: str, out_dir: str,
             build: Callable[[Config, frames.Stores], list[Stage]] = build_stages, save_root: str | None = None,
             savers: dict | None = None) -> dict:
@@ -161,31 +214,21 @@ def execute(cfg: Config, videos_dir: str, out_dir: str,
 
     save_root turns on per-stage saving (execution/save.py); savers replaces its saver functions (tests).
     """
-    videos = list_videos(videos_dir)
-    infos = [probe(v) for v in videos]
+    videos, infos = probe_videos(videos_dir)
     check_shm_budget(cfg, infos)
     os.makedirs(out_dir, exist_ok=True)
 
     tmp = tempfile.mkdtemp(prefix='execution-')
     prefix = frames.new_prefix()
     try:
-        # The dummy is the last video under another path, so the pipeline treats it as any other video.
-        dummy = os.path.join(tmp, 'timing-dummy' + Path(videos[-1]).suffix)
-        shutil.copyfile(videos[-1], dummy)
+        dummy = copy_dummy(tmp, videos)
         # Every frames and canvases block comes from these pools, allocated before anything is timed.
-        frames_size, canvases_size = pool_sizes(cfg, infos)
-        stores = frames.Stores(frames.create_pool(prefix, 'frames', *frames_size),
-                               frames.create_pool(prefix, 'canvases', *canvases_size))
+        stores = create_pools(prefix, pool_sizes(cfg, infos))
         stages = build(cfg, stores)
         # Saving is opt-in; the dummy's results are never saved.
         if save_root is not None:
             stages = with_savers(stages, cfg, save_root, skip=dummy, savers=savers or SAVERS)
-        arrivals: list[float] = []
-        results: dict[str, Tracked] = {}
-        for result in run(stages, [dummy, *videos], cfg.system.queue_maxsize):
-            arrivals.append(time.perf_counter())
-            if result.video != dummy:
-                results[result.video] = result
+        runtime_s, results = timed_results(run(stages, [dummy, *videos], cfg.system.queue_maxsize), dummy, videos)
         # A clean run gives every slot back exactly once (a missing or double release is a lifetime bug).
         frames.check_returned(stores.frames)
         frames.check_returned(stores.canvases)
@@ -194,20 +237,8 @@ def execute(cfg: Config, videos_dir: str, out_dir: str,
         # The pools (and, after a failure, anything else under the prefix) are freed whatever happened.
         frames.unlink_all(prefix)
 
-    # Every video must come back exactly once (the engine guarantees it; check before writing anything).
-    if sorted(results) != videos or len(arrivals) != len(videos) + 1:
-        raise RuntimeError(f'expected {len(videos)} results plus the dummy, got {len(arrivals)} '
-                           f'covering {len(results)} videos')
     # Writing happens after the last arrival so it cannot slow the timed run.
-    for video, result in results.items():
-        save_tracking_results(result.frame_tracks, os.path.join(out_dir, Path(video).stem + '.jsonl'))
-    summary = {'videos': len(videos), 'runtime_s': arrivals[-1] - arrivals[0],
-               'frames': sum(i.frame_count for i in infos), 'saved': save_root is not None,
-               'video_frames': {Path(i.path).stem: i.frame_count for i in infos}}
-    # The file contract for callers such as profiling; written last, after every track file.
-    with open(os.path.join(out_dir, 'summary.json'), 'w') as f:
-        json.dump(summary, f, indent=2)
-    return summary
+    return write_outputs(out_dir, results, infos, runtime_s, saved=save_root is not None)
 
 
 def main() -> int:
