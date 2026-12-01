@@ -19,6 +19,7 @@ so the timed run allocates no shared memory (execution/frames.py, "Pools").
 
 import argparse
 import json
+import math
 import os
 import shutil
 import sys
@@ -47,6 +48,11 @@ SHM_DIR = '/dev/shm'
 GATE_DELAY_S = 0.1
 # How long a real video's decode worker waits for the gate before failing the run (the dummy failed or hung).
 GATE_WAIT_S = 600.0
+# Canvases a canvases slot holds per sampled frame: pack can need more canvases than sampled frames (padded, densely
+# tiled frames; jnc2 packed 119 sampled frames into 120 canvases), and a block bigger than its slot fails the video.
+# ponytail: a guessed margin (a video over it still fails, loudly, in frames.acquire); the planned cap (more canvases
+# than frames: pass the frames whole) makes the bound exactly the sampled frames.
+CANVASES_PER_SAMPLED_FRAME = 1.25
 
 
 def parse_args():
@@ -134,9 +140,9 @@ def canvases_block_bytes(info: VideoInfo, sample_rate: int, tile_size: int, canv
     # Canvas pixel size exactly as pack computes it.
     canvas_h = max(1, int(round(info.height // tile_size * canvas_scale))) * tile_size
     canvas_w = max(1, int(round(info.width // tile_size * canvas_scale))) * tile_size
-    # shortcut: assumes at most one collage per sampled frame (caldot1-y05 te01 at s=4: 59 collages for
-    # 226 sampled frames); count collages if a run trips the /dev/shm check unexpectedly.
-    return len(sampled) * canvas_h * canvas_w * 3
+    # Room for CANVASES_PER_SAMPLED_FRAME collages per sampled frame, rounded up.
+    collages = math.ceil(len(sampled) * CANVASES_PER_SAMPLED_FRAME)
+    return collages * canvas_h * canvas_w * 3
 
 
 def pool_sizes(cfg: Config, infos: list[VideoInfo]) -> tuple[PoolSize, PoolSize]:
