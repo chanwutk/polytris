@@ -201,11 +201,11 @@ experiments/    Everything that produces the paper's numbers:
   measurements-results/  committed outputs of the measurements
   ablation/         the mistrack-rate ablation (Fig. 11)
   fanout_profiling/ the earlier fan-out validation sweep (every configuration at once, shared intermediates)
+  leap/             LEAP's evaluator and our LEAP runners, copied from tetris-leap
   tools/            scripts-vs-pipeline comparisons, benchmarks, paper and profiling configs
   configs/          configs for those tools, incl. the per-dataset profiling sweeps
   tests/            tests for the code above, incl. the equivalence tests
 modules/        Vendored third-party code (Detectron2, TrackEval, Darknet)
-demo/           Interactive visualization assets
 paper/          Manuscript source (LaTeX, anonymized for review)
 ```
 
