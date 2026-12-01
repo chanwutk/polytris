@@ -12,7 +12,7 @@ from tests.profiling.fixtures import FakeRunner, sweep_doc, videos_with_referenc
 
 def swept(tmp_path, **params):
     cfg = parse_sweep_config(sweep_doc(tmp_path, **params))
-    pm.sweep(cfg, runner=FakeRunner(), videos=videos_with_references(tmp_path))
+    pm.sweep(cfg, isolated=True, runner=FakeRunner(), videos=videos_with_references(tmp_path))
     return cfg
 
 
@@ -33,7 +33,7 @@ def test_pending_runs_are_the_configurations_that_ran_and_are_not_scored(tmp_pat
 
 def test_failed_runs_have_no_result_and_are_not_scored(tmp_path):
     cfg = parse_sweep_config(sweep_doc(tmp_path, sample_rates=[1], mistrack_tolerances=[None]))
-    pm.sweep(cfg, runner=FakeRunner(fail={'C_60_1_r050_none_s100_sortcython'}), videos=videos_with_references(tmp_path))
+    pm.sweep(cfg, isolated=True, runner=FakeRunner(fail={'C_60_1_r050_none_s100_sortcython'}), videos=videos_with_references(tmp_path))
     assert [Path(p).name for p in ev.pending_runs(cfg)] == ['C_60_1_r050_none_s100_bytetrackcython']
 
 
