@@ -142,10 +142,27 @@ def _stage(name, process=fp.middle, **kw) -> Stage:
     ({'a': [_stage('pack', procs=2)], 'b': [_stage('pack', procs=3)]}, 'differ in how it runs'),
     ({'a': [_stage('pack')], 'b': [_stage('pack', process=fp.pack)]}, 'differ in how it runs'),
     ({'a': [_stage('detect', gpu=0)], 'b': [_stage('detect', gpu=1)]}, 'differ in how it runs'),
+    # Two gates would be two output queues for one decode stage.
+    ({'a': [_stage('decode', out_queue=sh.DecodeGate('d').queue)],
+      'b': [_stage('decode', out_queue=sh.DecodeGate('d').queue)]}, 'differ in how it runs'),
 ])
 def test_stages_that_cannot_be_shared_are_refused(builds, match):
     with pytest.raises(StartupError, match=match):
         sh.shared_stages(builds)
+
+
+def test_one_gate_wraps_every_configurations_decode_alike():
+    gate = sh.DecodeGate('d')
+    stages = sh.shared_stages({cid: gate.wrap([_stage('decode'), _stage('track')]) for cid in 'ab'})
+    assert stages[0].out_queue is gate.queue and stages[1].out_queue is None
+
+
+def test_the_gate_knows_a_jobs_dummy_and_never_takes_the_warm_up_marker_for_it():
+    dummy = '/tmp/timing-dummy.avi'
+    assert sh.job_is_video(dummy, sh.Job('a', fp.Msg(dummy, None, [])))
+    assert not sh.job_is_video(dummy, sh.Job('a', fp.Msg('/videos/a.avi', None, [])))
+    # The marker carries no message; it is no video.
+    assert not sh.job_is_video(dummy, sh.Job('a', None, warm_up=True))
 
 
 def test_a_model_stage_is_set_up_once_and_a_cheap_stage_once_per_configuration():
@@ -254,11 +271,19 @@ def test_every_configurations_dummy_leaves_decode_first_with_two_decode_workers(
 
 
 def test_without_rearming_a_later_configurations_real_video_overtakes_its_dummy(tmp_path, videos, monkeypatch):
-    monkeypatch.setattr(sh.DecodeGate, 'rearm', lambda self: None)
+    # Close the gate before the first configuration only (it is open after the warm-up marker).
+    closed = []
+    real = sh.DecodeGate.rearm
+
+    def first_only(self):
+        if not closed:
+            real(self)
+        closed.append(True)
+    monkeypatch.setattr(sh.DecodeGate, 'rearm', first_only)
     docs = config_docs(tmp_path, **ONE_PIPELINE)
     with pytest.raises(RuntimeError, match='overtook'):
         run(tmp_path, videos, docs, dummy_decode_s=0.5)
-    # The first configuration (gate closed from the start) finished; the second was refused.
+    # The first configuration (gate closed) finished; the second (gate left open) was refused.
     assert [r['id'] for r in json.loads((tmp_path / 'record.json').read_text())['ran']] == list(docs)[:1]
 
 

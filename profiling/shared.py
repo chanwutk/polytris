@@ -16,7 +16,8 @@ SHARED_SETUP once, shared by all), and each message is processed with its own co
 Each configuration is timed exactly as execute() times it: its own timing dummy first, then its videos, and only after
 its last result has arrived are the next configuration's fed (the barrier), so runtime_s keeps its definition.  The
 pipeline's one DecodeGate is re-armed before each configuration, so that configuration's dummy leaves decode first
-too (timed_results fails a configuration whose first result is not its dummy's).  Its
+too (timed_results fails a configuration whose first result is not its dummy's); it is opened once, for the warm-up
+marker, which is no video.  Its
 tracks and summary.json are written as execute() writes them, then its entry is added to the record.  After the last
 one, the first configuration runs again into repeat_out (the drift check).
 
@@ -51,7 +52,7 @@ from typing import Any, Callable, Iterator, NamedTuple
 
 from execution import frames
 from execution.config import Config, ConfigError, load_config
-from execution.main import (DecodeGate, VideoInfo, StartupError, check_shm_budget, copy_dummy, create_pools,
+from execution.main import (DecodeGate, is_video, VideoInfo, StartupError, check_shm_budget, copy_dummy, create_pools,
                             pool_sizes, probe_videos, timed_results, write_outputs)
 from execution.pipeline import PipelineError, Stage, Worker, run
 from execution.stages import Tracked, build_stages
@@ -155,6 +156,11 @@ def process_job(process: Callable[[Any, Any], Any], states: dict, job: Job) -> J
     return Job(job.config, process(states[job.config], job.message))
 
 
+def job_is_video(video: str, job: Job) -> bool:
+    """DecodeGate's dummy test for a shared pipeline: whether a decode output's Job holds video's (never the marker)."""
+    return not job.warm_up and is_video(video, job.message)
+
+
 def shared_stages(builds: dict[str, list[Stage]]) -> list[Stage]:
     """One stage list running every configuration: builds maps each configuration id to its build_stages() list."""
     ids = list(builds)
@@ -180,8 +186,8 @@ def shared_stages(builds: dict[str, list[Stage]]) -> list[Stage]:
         # Only the setup may differ between configurations; what runs, and where, must be the same.
         for cid in ids[1:]:
             other = builds[cid][i]
-            if (other.process, other.procs, other.gpu, other.fan_out, other.save) != \
-                    (stage.process, stage.procs, stage.gpu, stage.fan_out, stage.save):
+            if (other.process, other.procs, other.gpu, other.fan_out, other.save, other.out_queue) != \
+                    (stage.process, stage.procs, stage.gpu, stage.fan_out, stage.save, stage.out_queue):
                 raise StartupError(f'stage {stage.name}: configurations {ids[0]} and {cid} differ in how it runs')
         setups = {cid: builds[cid][i].setup for cid in ids}
         out.append(stage._replace(setup=partial(setup_every_configuration, stage.name in SHARED_SETUP, setups),
@@ -254,13 +260,15 @@ def run_pipeline(entries: list[Entry], videos_dir: str, record_path: str, launch
         dummy = copy_dummy(tmp, videos)
         stores = create_pools(prefix, pool_sizes(first, infos))
         # One decode gate for the pipeline's life, re-armed before each configuration (run_one); it gives every
-        # configuration's build the same gated decode function, as shared_stages requires.
-        gate = DecodeGate(dummy)
+        # configuration's build the same gated output queue for decode, as shared_stages requires.  Messages are Jobs.
+        gate = DecodeGate(dummy, partial(job_is_video, dummy))
         stages = shared_stages({cid: gate.wrap(build(cfg, stores)) for cid, cfg in cfgs.items()})
         # One input stream for the pipeline's whole life: configurations are fed into it one at a time.
         stream = run(stages, iter(feed.get, END), first.system.queue_maxsize)
         # The warm-up marker comes out once a worker of every stage has finished its setup; a setup that fails
         # (a model that will not load) fails every configuration alike, so it is a startup error.
+        # The marker is no video: the gate is open for it, and run_one closes it before the first configuration.
+        gate.open()
         feed.put(Job(ids[0], None, warm_up=True))
         try:
             warm = next(stream)

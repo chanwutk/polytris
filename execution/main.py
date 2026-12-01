@@ -10,44 +10,47 @@ With --save, every stage's non-pixel results also go to <dir>/execution/... (exe
 the machine with the timed run, so such a run's runtime is marked saved.  Timing lives here, not in the pipeline: a copy of the last video is fed
 first as a dummy (it also warms every model up), each result's arrival time is recorded, and the
 runtime is the last arrival minus the first, so N real videos span N intervals.  The dummy's result must
-arrive first: decode may have several workers, so a DecodeGate holds real videos' frames until the dummy's are out
-of decode, every later stage's single worker keeps that order, and a run whose first result is not the dummy's
+arrive first: decode may have several workers, so a DecodeGate holds real videos' frames until the dummy's are in
+decode's output queue, every later stage's single worker keeps that order, and a run whose first result is not the dummy's
 fails.  The dummy's result is discarded and its copy deleted.  Outputs are written only after the last arrival.
 Every shared block of the run comes from two pools (frames, canvases) allocated before the dummy starts,
 so the timed run allocates no shared memory (execution/frames.py, "Pools").
 """
 
 import argparse
+import fcntl
 import json
 import math
 import os
+import queue
 import shutil
 import sys
 import tempfile
-import threading
 import time
 from collections import Counter
 from functools import partial
 from pathlib import Path
-from typing import Callable, Iterable, NamedTuple
+from typing import Any, Callable, Iterable, NamedTuple
 
 import cv2
 import multiprocessing as mp
+import multiprocessing.queues as mp_queues
+from multiprocessing.reduction import ForkingPickler
 
 from execution import frames
 from execution.config import Config, ConfigError, load_config
-from execution.pipeline import Stage, run
+from execution.pipeline import STOP, Stage, run
 from execution.save import SAVERS, with_savers
 from execution.stages import Tracked, build_stages, frame_selection
 from tetris.utilities import save_tracking_results
 
 VIDEO_EXTENSIONS = ('.mp4', '.avi', '.mov', '.mkv')
 SHM_DIR = '/dev/shm'
-# How long after the timing dummy leaves decode the decode gate opens: time for the queue's background thread to send
-# the dummy's frames, so they reach classify ahead of any real video's (DecodeGate).
-GATE_DELAY_S = 0.1
 # How long a real video's decode worker waits for the gate before failing the run (the dummy failed or hung).
 GATE_WAIT_S = 600.0
+# The gated queue's pipe buffer: decode's messages are at most ~25 KB (1,075 frames' index arrays at s=1), so 1 MB holds
+# queue_maxsize of them many times over and an inline write never waits for classify to read (Linux's default is 64 KB).
+GATE_PIPE_BYTES = 1 << 20
 # Canvases a canvases slot holds per sampled frame: pack can need more canvases than sampled frames (padded, densely
 # tiled frames; jnc2 packed 119 sampled frames into 120 canvases), and a block bigger than its slot fails the video.
 # ponytail: a guessed margin (a video over it still fails, loudly, in frames.acquire); the planned cap (more canvases
@@ -233,64 +236,97 @@ class DecodeGate:
     """Keeps the timing dummy's decoded frames ahead of every real video's when decode has several workers.
 
     The dummy is fed first, but two decode workers start it and the first real video together, and either can finish
-    first.  Gated decode workers share one event: the worker that decoded the dummy sets it delay_s later (from a
-    timer thread, so its own result goes out at once and the queue's background thread has time to send it), and a
-    worker that decoded a real video waits for it before handing its result on.  Every later stage has one worker,
-    which keeps that order, so the dummy's result arrives first (execute() checks it).  Once set the event stays set,
-    so no later video waits.  rearm() clears it for the next dummy of a long-lived pipeline, while nothing is in
-    flight; it also starts a new generation, so a previous dummy's timer that fires late cannot open the new round's
-    gate.  Stages built without wrap() (no dummy) run as before.
+    first.  wrap() gives decode a GatedQueue as its output queue: the dummy's message is written to the pipe at once and
+    then opens the gate, and a real video's message waits for the gate before it is written.  Every message is written
+    in the order put() is called, so the dummy's is in the pipe before any real video's; every later stage has one
+    worker, which keeps that order, and the dummy's result arrives first (execute() checks it).  The gate starts closed
+    and stays open once opened; rearm() closes it for the next dummy of a long-lived pipeline, while nothing is in
+    flight, and open() lets through what is not a video (a shared pipeline's warm-up marker).  Stages built without
+    wrap() (no dummy) run as before.
     """
 
-    def __init__(self, dummy: str, delay_s: float = GATE_DELAY_S, wait_s: float = GATE_WAIT_S):
-        self.dummy, self.delay_s, self.wait_s = dummy, delay_s, wait_s
-        ctx = mp.get_context('spawn')
-        # A spawn-context event and round counter, handed to the decode workers when they start.
-        self.event = ctx.Event()
-        self.generation = ctx.Value('q', 0)
-        # One gated function per original decode function, so every build wrapped by this gate shares it (profiling's
-        # shared pipelines require each configuration's stage to run the same process).
-        self._gated: dict[Callable, Callable] = {}
+    def __init__(self, dummy: str, is_dummy: Callable[[Any], bool] | None = None, wait_s: float = GATE_WAIT_S):
+        self.dummy = dummy
+        # A spawn-context event, shared with the decode workers through their output queue.
+        self.event = mp.get_context('spawn').Event()
+        # One factory for the gate's life, so every build wrapped by this gate shares it (profiling's shared pipelines
+        # require each configuration's stage to be the same).  By default a message is the dummy's when its video is.
+        self.queue = partial(gated_queue, self.event, is_dummy or partial(is_video, dummy), wait_s)
 
     def wrap(self, stages: list[Stage]) -> list[Stage]:
-        """The stages with decode's process behind the gate; every other stage unchanged."""
-        return [s._replace(process=self._gated_process(s.process)) if s.name == 'decode' else s for s in stages]
+        """The stages with decode's output queue behind the gate; every other stage unchanged."""
+        return [s._replace(out_queue=self.queue) if s.name == 'decode' else s for s in stages]
 
-    def _gated_process(self, process: Callable) -> Callable:
-        """The gated version of a decode process, made once per process."""
-        if process not in self._gated:
-            self._gated[process] = partial(gated_decode, self.event, self.generation, self.dummy, self.delay_s,
-                                           self.wait_s, process)
-        return self._gated[process]
+    def open(self) -> None:
+        """Let every message through, until rearm()."""
+        self.event.set()
 
     def rearm(self) -> None:
-        """Close the gate for the next dummy (only while nothing is in flight), in a new generation."""
-        # Under the counter's lock, so a pending timer either opened the old round before this or sees the new one.
-        with self.generation.get_lock():
-            self.generation.value += 1
-            self.event.clear()
+        """Close the gate for the next dummy (only while nothing is in flight)."""
+        self.event.clear()
 
 
-def _open_gate(event, generation, round_: int) -> None:
-    """The dummy's timer: open the gate, unless rearm() has started another round since the dummy left decode."""
-    with generation.get_lock():
-        if generation.value == round_:
+def is_video(video: str, message) -> bool:
+    """Whether a decode output (anything with a .video path) belongs to video."""
+    return message.video == video
+
+
+def gated_queue(event, is_dummy: Callable[[Any], bool], wait_s: float, ctx, maxsize: int) -> 'GatedQueue':
+    """A Stage.out_queue factory: the pipeline calls it with its context and queue size."""
+    return GatedQueue(event, is_dummy, wait_s, maxsize, ctx=ctx)
+
+
+class GatedQueue(mp_queues.Queue):
+    """A bounded multiprocessing queue whose put() writes to the pipe itself, behind a gate (DecodeGate).
+
+    multiprocessing.Queue.put only appends to a buffer that a background thread writes later, so a message put first
+    can reach the pipe second.  Here put() takes a slot, pickles, and writes under the queue's write lock, as that
+    thread does, before returning: pipe order is call order.  get() is inherited.  This uses the base class's private
+    _sem, _wlock and _writer (unchanged since Python 3.4); __init__ checks they are there, so a Python that changed them
+    fails at pipeline start, not mid-run.
+    """
+
+    def __init__(self, event, is_dummy: Callable[[Any], bool], wait_s: float, maxsize: int = 0, *, ctx):
+        super().__init__(maxsize, ctx=ctx)
+        for name in ('_sem', '_wlock', '_writer'):
+            if getattr(self, name, None) is None:
+                raise RuntimeError(f'GatedQueue needs multiprocessing.Queue.{name}, which this Python does not have')
+        self._gate = (event, is_dummy, wait_s)
+        # A bigger pipe, so a write never waits for the reader (GATE_PIPE_BYTES); Linux only.
+        if hasattr(fcntl, 'F_SETPIPE_SZ'):
+            fcntl.fcntl(self._writer.fileno(), fcntl.F_SETPIPE_SZ, GATE_PIPE_BYTES)
+
+    def __getstate__(self):
+        # Spawned workers get the gate with the queue.
+        return super().__getstate__(), self._gate
+
+    def __setstate__(self, state):
+        base, self._gate = state
+        super().__setstate__(base)
+
+    def put(self, obj, block: bool = True, timeout: float | None = None) -> None:
+        if self._closed:
+            raise ValueError(f'Queue {self!r} is closed')
+        event, is_dummy, wait_s = self._gate
+        # The shutdown marker is never held; the dummy's message never waits.
+        dummy = obj is not STOP and is_dummy(obj)
+        # A real video waits before taking a slot, so waiting messages cannot fill the queue and keep the dummy out.
+        if obj is not STOP and not dummy and not event.wait(wait_s):
+            raise TimeoutError(f'{_video_of(obj)}: waited {wait_s:g} s for the timing dummy to leave decode')
+        if not self._sem.acquire(block, timeout):
+            raise queue.Full
+        data = ForkingPickler.dumps(obj)
+        with self._wlock:
+            self._writer.send_bytes(data)
+        # The dummy's message is in the pipe: every later write lands behind it.
+        if dummy:
             event.set()
 
 
-def gated_decode(event, generation, dummy: str, delay_s: float, wait_s: float, process: Callable, state, video: str):
-    """decode's process behind the gate: the dummy's worker opens it, a real video's worker waits for it."""
-    decoded = process(state, video)
-    if video == dummy:
-        # Open the gate a moment after this result is handed on.  Not a daemon thread: when this worker gets no more
-        # videos it exits right away, and the interpreter waits for the timer (at most delay_s) instead of killing it
-        # unfired, which would leave the other decode workers waiting on a gate that never opens.
-        timer = threading.Timer(delay_s, _open_gate, args=(event, generation, generation.value))
-        timer.start()
-    elif not event.wait(wait_s):
-        # The dummy never left decode (it failed or hung): fail rather than wait forever.
-        raise TimeoutError(f'{video}: waited {wait_s:g} s for the timing dummy to leave decode')
-    return decoded
+def _video_of(message) -> str:
+    """A message's video for error reports (decode outputs carry .video; shared pipelines wrap them in a Job)."""
+    inner = getattr(message, 'message', message)
+    return str(getattr(inner, 'video', inner))[:300]
 
 
 def execute(cfg: Config, videos_dir: str, out_dir: str,
