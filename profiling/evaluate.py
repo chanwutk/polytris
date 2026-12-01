@@ -25,6 +25,7 @@ import numpy as np
 
 from execution.config import ConfigError
 from profiling.config import SweepConfig, load_sweep_config
+from profiling.files import write_json_atomically
 
 
 def parse_args():
@@ -91,20 +92,12 @@ def evaluate_run(run_dir: str, reference_dir: str, reference_file: str) -> dict[
         return to_json(trackeval_sequences(track_dir, result['video_files'], reference_dir, reference_file, scratch))
 
 
-def _write_json_atomically(path: str, value) -> None:
-    """Write to a temporary file and rename, so a reader never sees half a file."""
-    tmp = path + '.tmp'
-    with open(tmp, 'w') as f:
-        json.dump(value, f)
-    os.replace(tmp, path)
-
-
 def _evaluate_one(args: tuple[str, str, str]) -> tuple[str, str | None]:
     """Pool task: score one run directory; returns (run_dir, error text or None)."""
     run_dir, reference_dir, reference_file = args
     try:
         evaluation = evaluate_run(run_dir, reference_dir, reference_file)
-        _write_json_atomically(os.path.join(run_dir, 'evaluation.json'), evaluation)
+        write_json_atomically(os.path.join(run_dir, 'evaluation.json'), evaluation, indent=None)
         return run_dir, None
     except Exception:
         error = traceback.format_exc()

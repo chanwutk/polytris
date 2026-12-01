@@ -28,7 +28,7 @@ import time
 from collections import Counter
 from functools import partial
 from pathlib import Path
-from typing import Callable, NamedTuple
+from typing import Callable, Iterable, NamedTuple
 
 import cv2
 import multiprocessing as mp
@@ -164,40 +164,122 @@ def check_shm_budget(cfg: Config, infos: list[VideoInfo], shm_dir: str = SHM_DIR
             f'lower system.queue_maxsize or stage procs, or raise shm_size')
 
 
+def probe_videos(videos_dir: str) -> tuple[list[str], list[VideoInfo]]:
+    """The directory's videos, sorted, and each one's checked metadata."""
+    videos = list_videos(videos_dir)
+    return videos, [probe(v) for v in videos]
+
+
+def copy_dummy(tmp: str, videos: list[str]) -> str:
+    """The timing dummy: the last video under another path in tmp, so the pipeline treats it as any other video."""
+    dummy = os.path.join(tmp, 'timing-dummy' + Path(videos[-1]).suffix)
+    shutil.copyfile(videos[-1], dummy)
+    return dummy
+
+
+def create_pools(prefix: str, sizes: tuple[PoolSize, PoolSize]) -> frames.Stores:
+    """The frames and canvases pools, every page allocated, before anything is timed."""
+    frames_size, canvases_size = sizes
+    return frames.Stores(frames.create_pool(prefix, 'frames', *frames_size),
+                         frames.create_pool(prefix, 'canvases', *canvases_size))
+
+
+def timed_results(results: Iterable[Tracked], dummy: str, videos: list[str]) -> tuple[float, dict[str, Tracked]]:
+    """Time a run from its results: (last arrival minus the dummy's, each real video's result).
+
+    results yields the dummy's result and every video's, in arrival order; the dummy is fed first (and kept first by
+    DecodeGate), so its arrival starts the clock and N real videos span N intervals.
+    """
+    arrivals: list[float] = []
+    out: dict[str, Tracked] = {}
+    first = None
+    for result in results:
+        arrivals.append(time.perf_counter())
+        first = result.video if first is None else first
+        if result.video != dummy:
+            out[result.video] = result
+    # Every video must come back exactly once (the engine guarantees it; check before writing anything).
+    if sorted(out) != videos or len(arrivals) != len(videos) + 1:
+        raise RuntimeError(f'expected {len(videos)} results plus the dummy, got {len(arrivals)} '
+                           f'covering {len(out)} videos')
+    # The clock starts at the first arrival, so it must be the dummy's: then runtime_s spans exactly the real videos.
+    if first != dummy:
+        raise RuntimeError(f'the first result was {Path(first).name}, not the timing dummy: a real video overtook it, '
+                           f'so runtime_s would not cover every real video')
+    return arrivals[-1] - arrivals[0], out
+
+
+def write_outputs(out_dir: str, results: dict[str, Tracked], infos: list[VideoInfo], runtime_s: float,
+                  saved: bool) -> dict:
+    """Each video's tracks, then summary.json (the contract callers read, so written last); returns the summary."""
+    os.makedirs(out_dir, exist_ok=True)
+    for video, result in results.items():
+        save_tracking_results(result.frame_tracks, os.path.join(out_dir, Path(video).stem + '.jsonl'))
+    summary = {'videos': len(infos), 'runtime_s': runtime_s,
+               'frames': sum(i.frame_count for i in infos), 'saved': saved,
+               'video_frames': {Path(i.path).stem: i.frame_count for i in infos}}
+    with open(os.path.join(out_dir, 'summary.json'), 'w') as f:
+        json.dump(summary, f, indent=2)
+    return summary
+
+
 class DecodeGate:
     """Keeps the timing dummy's decoded frames ahead of every real video's when decode has several workers.
 
     The dummy is fed first, but two decode workers start it and the first real video together, and either can finish
     first.  Gated decode workers share one event: the worker that decoded the dummy sets it delay_s later (from a
-    daemon timer, so its own result goes out at once and the queue's background thread has time to send it), and a
+    timer thread, so its own result goes out at once and the queue's background thread has time to send it), and a
     worker that decoded a real video waits for it before handing its result on.  Every later stage has one worker,
     which keeps that order, so the dummy's result arrives first (execute() checks it).  Once set the event stays set,
     so no later video waits.  rearm() clears it for the next dummy of a long-lived pipeline, while nothing is in
-    flight.  Stages built without wrap() (no dummy) run as before.
+    flight; it also starts a new generation, so a previous dummy's timer that fires late cannot open the new round's
+    gate.  Stages built without wrap() (no dummy) run as before.
     """
 
     def __init__(self, dummy: str, delay_s: float = GATE_DELAY_S, wait_s: float = GATE_WAIT_S):
         self.dummy, self.delay_s, self.wait_s = dummy, delay_s, wait_s
-        # A spawn-context event, handed to the decode workers when they start.
-        self.event = mp.get_context('spawn').Event()
+        ctx = mp.get_context('spawn')
+        # A spawn-context event and round counter, handed to the decode workers when they start.
+        self.event = ctx.Event()
+        self.generation = ctx.Value('q', 0)
+        # One gated function per original decode function, so every build wrapped by this gate shares it (profiling's
+        # shared pipelines require each configuration's stage to run the same process).
+        self._gated: dict[Callable, Callable] = {}
 
     def wrap(self, stages: list[Stage]) -> list[Stage]:
         """The stages with decode's process behind the gate; every other stage unchanged."""
-        return [s._replace(process=partial(gated_decode, self.event, self.dummy, self.delay_s, self.wait_s, s.process))
-                if s.name == 'decode' else s for s in stages]
+        return [s._replace(process=self._gated_process(s.process)) if s.name == 'decode' else s for s in stages]
+
+    def _gated_process(self, process: Callable) -> Callable:
+        """The gated version of a decode process, made once per process."""
+        if process not in self._gated:
+            self._gated[process] = partial(gated_decode, self.event, self.generation, self.dummy, self.delay_s,
+                                           self.wait_s, process)
+        return self._gated[process]
 
     def rearm(self) -> None:
-        """Close the gate for the next dummy (only while nothing is in flight)."""
-        self.event.clear()
+        """Close the gate for the next dummy (only while nothing is in flight), in a new generation."""
+        # Under the counter's lock, so a pending timer either opened the old round before this or sees the new one.
+        with self.generation.get_lock():
+            self.generation.value += 1
+            self.event.clear()
 
 
-def gated_decode(event, dummy: str, delay_s: float, wait_s: float, process: Callable, state, video: str):
+def _open_gate(event, generation, round_: int) -> None:
+    """The dummy's timer: open the gate, unless rearm() has started another round since the dummy left decode."""
+    with generation.get_lock():
+        if generation.value == round_:
+            event.set()
+
+
+def gated_decode(event, generation, dummy: str, delay_s: float, wait_s: float, process: Callable, state, video: str):
     """decode's process behind the gate: the dummy's worker opens it, a real video's worker waits for it."""
     decoded = process(state, video)
     if video == dummy:
-        # Open the gate a moment after this result is handed on; a daemon thread never keeps the worker alive.
-        timer = threading.Timer(delay_s, event.set)
-        timer.daemon = True
+        # Open the gate a moment after this result is handed on.  Not a daemon thread: when this worker gets no more
+        # videos it exits right away, and the interpreter waits for the timer (at most delay_s) instead of killing it
+        # unfired, which would leave the other decode workers waiting on a gate that never opens.
+        timer = threading.Timer(delay_s, _open_gate, args=(event, generation, generation.value))
         timer.start()
     elif not event.wait(wait_s):
         # The dummy never left decode (it failed or hung): fail rather than wait forever.
@@ -212,34 +294,22 @@ def execute(cfg: Config, videos_dir: str, out_dir: str,
 
     save_root turns on per-stage saving (execution/save.py); savers replaces its saver functions (tests).
     """
-    videos = list_videos(videos_dir)
-    infos = [probe(v) for v in videos]
+    videos, infos = probe_videos(videos_dir)
     check_shm_budget(cfg, infos)
     os.makedirs(out_dir, exist_ok=True)
 
     tmp = tempfile.mkdtemp(prefix='execution-')
     prefix = frames.new_prefix()
     try:
-        # The dummy is the last video under another path, so the pipeline treats it as any other video.
-        dummy = os.path.join(tmp, 'timing-dummy' + Path(videos[-1]).suffix)
-        shutil.copyfile(videos[-1], dummy)
+        dummy = copy_dummy(tmp, videos)
         # Every frames and canvases block comes from these pools, allocated before anything is timed.
-        frames_size, canvases_size = pool_sizes(cfg, infos)
-        stores = frames.Stores(frames.create_pool(prefix, 'frames', *frames_size),
-                               frames.create_pool(prefix, 'canvases', *canvases_size))
+        stores = create_pools(prefix, pool_sizes(cfg, infos))
         # The decode gate keeps the dummy's frames ahead of every real video's out of decode.
         stages = DecodeGate(dummy).wrap(build(cfg, stores))
         # Saving is opt-in; the dummy's results are never saved.
         if save_root is not None:
             stages = with_savers(stages, cfg, save_root, skip=dummy, savers=savers or SAVERS)
-        arrivals: list[float] = []
-        results: dict[str, Tracked] = {}
-        first = None
-        for result in run(stages, [dummy, *videos], cfg.system.queue_maxsize):
-            arrivals.append(time.perf_counter())
-            first = result.video if first is None else first
-            if result.video != dummy:
-                results[result.video] = result
+        runtime_s, results = timed_results(run(stages, [dummy, *videos], cfg.system.queue_maxsize), dummy, videos)
         # A clean run gives every slot back exactly once (a missing or double release is a lifetime bug).
         frames.check_returned(stores.frames)
         frames.check_returned(stores.canvases)
@@ -248,24 +318,8 @@ def execute(cfg: Config, videos_dir: str, out_dir: str,
         # The pools (and, after a failure, anything else under the prefix) are freed whatever happened.
         frames.unlink_all(prefix)
 
-    # Every video must come back exactly once (the engine guarantees it; check before writing anything).
-    if sorted(results) != videos or len(arrivals) != len(videos) + 1:
-        raise RuntimeError(f'expected {len(videos)} results plus the dummy, got {len(arrivals)} '
-                           f'covering {len(results)} videos')
-    # The clock starts at the first arrival, so it must be the dummy's: then runtime_s spans exactly the real videos.
-    if first != dummy:
-        raise RuntimeError(f'the first result was {Path(first).name}, not the timing dummy: a real video overtook it, '
-                           f'so runtime_s would not cover every real video')
     # Writing happens after the last arrival so it cannot slow the timed run.
-    for video, result in results.items():
-        save_tracking_results(result.frame_tracks, os.path.join(out_dir, Path(video).stem + '.jsonl'))
-    summary = {'videos': len(videos), 'runtime_s': arrivals[-1] - arrivals[0],
-               'frames': sum(i.frame_count for i in infos), 'saved': save_root is not None,
-               'video_frames': {Path(i.path).stem: i.frame_count for i in infos}}
-    # The file contract for callers such as profiling; written last, after every track file.
-    with open(os.path.join(out_dir, 'summary.json'), 'w') as f:
-        json.dump(summary, f, indent=2)
-    return summary
+    return write_outputs(out_dir, results, infos, runtime_s, saved=save_root is not None)
 
 
 def main() -> int:

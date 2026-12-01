@@ -15,7 +15,7 @@ from tests.profiling.fixtures import FakeRunner, sweep_doc, videos_with_referenc
 def swept(tmp_path, runtimes: dict[str, float] | None = None, hota: dict[str, float] | None = None, save=False, **params):
     """A finished sweep with fake runtimes, and an evaluation per run whose combined HOTA is controlled."""
     cfg = parse_sweep_config(sweep_doc(tmp_path, **params))
-    pm.sweep(cfg, save=save, runner=FakeRunner(runtime_s=10.0), videos=videos_with_references(tmp_path))
+    pm.sweep(cfg, save=save, isolated=True, runner=FakeRunner(runtime_s=10.0), videos=videos_with_references(tmp_path))
     runs = Path(cfg.profiling_dir, 'runs')
     for run in runs.iterdir():
         result = json.loads((run / 'result.json').read_text())

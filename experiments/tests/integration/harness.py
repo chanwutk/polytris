@@ -96,6 +96,25 @@ def require_detector(dataset: str) -> None:
         pytest.skip(f'{dataset}: detector checkpoint {path} unavailable ({e}); run python scripts/weights.py download')
 
 
+def sweep_config(tree: Tree, path: Path, output_root: Path, grid: dict, **extra) -> Path:
+    """The dataset's generated sweep config with the test's grid, the scratch cache, and its own output root.
+
+    Every tolerance runs (no dedup), so each output has its own counterpart; extra sets other top-level keys
+    (e.g. configurations).
+    """
+    from experiments.tools.profiling.make_configs import sweep_config as generated
+    exec_grid = yaml.safe_load((REPO / 'configs' / 'global.yaml').read_text())['EXEC']
+    detectors = yaml.safe_load((REPO / 'configs' / 'detectors.yaml').read_text())
+    raw = yaml.safe_dump(generated(tree.dataset, exec_grid, detectors), sort_keys=False)
+    # Artifacts and the reference tracks live in the scratch cache.
+    config = yaml.safe_load(raw.replace('/polyis-cache/', f'{tree.cache}/'))
+    config['output_root'] = str(output_root)
+    config['params'].update(grid, dedup_pruning=False)
+    config.update(extra)
+    path.write_text(yaml.safe_dump(config, sort_keys=False))
+    return path
+
+
 def scripts(tree: Tree, *names: str, **extra: str) -> None:
     """Run experiments/scripts/<name>.py for the tree's split, restricted to its clips."""
     flag = f'--{tree.split}'

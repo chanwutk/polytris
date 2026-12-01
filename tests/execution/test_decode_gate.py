@@ -6,7 +6,6 @@ import time
 from functools import partial
 from pathlib import Path
 
-import multiprocessing as mp
 import pytest
 
 from execution import main as m
@@ -89,23 +88,61 @@ def test_rearm_keeps_each_rounds_dummy_first_in_one_long_lived_pipeline():
 
 # ---------------------------------------------------------------- the worker side, in this process
 
-def test_the_dummys_worker_never_waits_and_opens_the_gate_later_from_a_daemon_timer():
-    event = mp.get_context('spawn').Event()
+def frames_of(state, video):
+    return 'frames'
+
+
+def test_the_dummys_worker_never_waits_and_opens_the_gate_later_from_a_timer_that_outlives_it():
+    gate = m.DecodeGate(DUMMY, delay_s=0.2, wait_s=5.0)
+    decode = gate.wrap([Stage('decode', fs.worker_setup, frames_of, 2)])[0].process
     start = time.perf_counter()
-    assert m.gated_decode(event, DUMMY, 0.2, 5.0, lambda state, video: 'frames', None, DUMMY) == 'frames'
-    # Returned at once, gate still closed; a daemon timer opens it about delay_s later.
-    assert time.perf_counter() - start < 0.1 and not event.is_set()
+    assert decode(None, DUMMY) == 'frames'
+    # Returned at once, gate still closed; a timer opens it about delay_s later.
+    assert time.perf_counter() - start < 0.1 and not gate.event.is_set()
+    # Not a daemon: a worker that exits right after the dummy still lets it fire.
     timers = [t for t in threading.enumerate() if isinstance(t, threading.Timer)]
-    assert timers and all(t.daemon for t in timers)
-    assert event.wait(2.0)
+    assert timers and not any(t.daemon for t in timers)
+    assert gate.event.wait(2.0)
+
+
+def test_the_gate_opens_even_when_the_dummys_worker_gets_no_more_videos():
+    # One real video and two decode workers: the dummy's worker stops right after the dummy.
+    stages = m.DecodeGate(DUMMY, wait_s=5.0).wrap(two_decode_workers({'timing-dummy.avi': 0.3}))
+    results = list(run(stages, [DUMMY, '/videos/a.avi'], queue_maxsize=2))
+    assert results == [DUMMY, '/videos/a.avi']
 
 
 def test_a_real_videos_worker_returns_once_the_gate_is_open_and_times_out_otherwise():
-    event = mp.get_context('spawn').Event()
-    with pytest.raises(TimeoutError, match='a.avi: waited'):
-        m.gated_decode(event, DUMMY, 0.1, 0.2, lambda state, video: 'frames', None, '/videos/a.avi')
-    event.set()
-    assert m.gated_decode(event, DUMMY, 0.1, 0.2, lambda state, video: 'frames', None, '/videos/a.avi') == 'frames'
+    gate = m.DecodeGate(DUMMY, delay_s=0.1, wait_s=0.2)
+    decode = gate.wrap([Stage('decode', fs.worker_setup, frames_of, 2)])[0].process
+    with pytest.raises(TimeoutError, match='a.avi: waited 0.2 s'):
+        decode(None, '/videos/a.avi')
+    gate.event.set()
+    assert decode(None, '/videos/a.avi') == 'frames'
+
+
+def test_a_previous_rounds_timer_firing_after_rearm_does_not_open_the_new_round():
+    gate = m.DecodeGate(DUMMY, delay_s=0.2, wait_s=5.0)
+    decode = gate.wrap([Stage('decode', fs.worker_setup, frames_of, 2)])[0].process
+    # The dummy leaves decode and its timer is pending; the next round starts before it fires.
+    decode(None, DUMMY)
+    gate.rearm()
+    time.sleep(0.5)
+    assert not gate.event.is_set()
+    # The new round's own dummy opens it.
+    decode(None, DUMMY)
+    assert gate.event.wait(2.0)
+
+
+def test_wrap_gives_every_build_the_same_gated_function():
+    gate = m.DecodeGate(DUMMY)
+    one = gate.wrap([Stage('decode', fs.worker_setup, fs.tag, 2)])
+    two = gate.wrap([Stage('decode', fs.worker_setup, fs.tag, 2)])
+    # Profiling's shared pipelines require each configuration's build to run the same process object.
+    assert one[0].process is two[0].process
+    # Another gate, or another original function, gets its own.
+    assert m.DecodeGate(DUMMY).wrap(one)[0].process is not one[0].process
+    assert gate.wrap([Stage('decode', fs.worker_setup, fs.timed_tag, 2)])[0].process is not one[0].process
 
 
 def test_wrap_changes_only_the_decode_stage_and_rearm_closes_the_gate():
