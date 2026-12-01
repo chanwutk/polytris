@@ -9,8 +9,10 @@ runtime, videos, frames, and whether it saved), and prints the summary as one JS
 With --save, every stage's non-pixel results also go to <dir>/execution/... (execution/save.py); savers share
 the machine with the timed run, so such a run's runtime is marked saved.  Timing lives here, not in the pipeline: a copy of the last video is fed
 first as a dummy (it also warms every model up), each result's arrival time is recorded, and the
-runtime is the last arrival minus the first, so N real videos span N intervals.  The dummy's
-result is discarded and its copy deleted.  Outputs are written only after the last arrival.
+runtime is the last arrival minus the first, so N real videos span N intervals.  The dummy's result must
+arrive first: decode may have several workers, so a DecodeGate holds real videos' frames until the dummy's are out
+of decode, every later stage's single worker keeps that order, and a run whose first result is not the dummy's
+fails.  The dummy's result is discarded and its copy deleted.  Outputs are written only after the last arrival.
 Every shared block of the run comes from two pools (frames, canvases) allocated before the dummy starts,
 so the timed run allocates no shared memory (execution/frames.py, "Pools").
 """
@@ -21,12 +23,15 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 import time
 from collections import Counter
+from functools import partial
 from pathlib import Path
 from typing import Callable, Iterable, NamedTuple
 
 import cv2
+import multiprocessing as mp
 
 from execution import frames
 from execution.config import Config, ConfigError, load_config
@@ -37,6 +42,11 @@ from tetris.utilities import save_tracking_results
 
 VIDEO_EXTENSIONS = ('.mp4', '.avi', '.mov', '.mkv')
 SHM_DIR = '/dev/shm'
+# How long after the timing dummy leaves decode the decode gate opens: time for the queue's background thread to send
+# the dummy's frames, so they reach classify ahead of any real video's (DecodeGate).
+GATE_DELAY_S = 0.1
+# How long a real video's decode worker waits for the gate before failing the run (the dummy failed or hung).
+GATE_WAIT_S = 600.0
 
 
 def parse_args():
@@ -177,19 +187,25 @@ def create_pools(prefix: str, sizes: tuple[PoolSize, PoolSize]) -> frames.Stores
 def timed_results(results: Iterable[Tracked], dummy: str, videos: list[str]) -> tuple[float, dict[str, Tracked]]:
     """Time a run from its results: (last arrival minus the dummy's, each real video's result).
 
-    results yields the dummy's result and every video's, in arrival order; the dummy is fed first, so its arrival
-    starts the clock and N real videos span N intervals.
+    results yields the dummy's result and every video's, in arrival order; the dummy is fed first (and kept first by
+    DecodeGate), so its arrival starts the clock and N real videos span N intervals.
     """
     arrivals: list[float] = []
     out: dict[str, Tracked] = {}
+    first = None
     for result in results:
         arrivals.append(time.perf_counter())
+        first = result.video if first is None else first
         if result.video != dummy:
             out[result.video] = result
     # Every video must come back exactly once (the engine guarantees it; check before writing anything).
     if sorted(out) != videos or len(arrivals) != len(videos) + 1:
         raise RuntimeError(f'expected {len(videos)} results plus the dummy, got {len(arrivals)} '
                            f'covering {len(out)} videos')
+    # The clock starts at the first arrival, so it must be the dummy's: then runtime_s spans exactly the real videos.
+    if first != dummy:
+        raise RuntimeError(f'the first result was {Path(first).name}, not the timing dummy: a real video overtook it, '
+                           f'so runtime_s would not cover every real video')
     return arrivals[-1] - arrivals[0], out
 
 
@@ -205,6 +221,47 @@ def write_outputs(out_dir: str, results: dict[str, Tracked], infos: list[VideoIn
     with open(os.path.join(out_dir, 'summary.json'), 'w') as f:
         json.dump(summary, f, indent=2)
     return summary
+
+
+class DecodeGate:
+    """Keeps the timing dummy's decoded frames ahead of every real video's when decode has several workers.
+
+    The dummy is fed first, but two decode workers start it and the first real video together, and either can finish
+    first.  Gated decode workers share one event: the worker that decoded the dummy sets it delay_s later (from a
+    daemon timer, so its own result goes out at once and the queue's background thread has time to send it), and a
+    worker that decoded a real video waits for it before handing its result on.  Every later stage has one worker,
+    which keeps that order, so the dummy's result arrives first (execute() checks it).  Once set the event stays set,
+    so no later video waits.  rearm() clears it for the next dummy of a long-lived pipeline, while nothing is in
+    flight.  Stages built without wrap() (no dummy) run as before.
+    """
+
+    def __init__(self, dummy: str, delay_s: float = GATE_DELAY_S, wait_s: float = GATE_WAIT_S):
+        self.dummy, self.delay_s, self.wait_s = dummy, delay_s, wait_s
+        # A spawn-context event, handed to the decode workers when they start.
+        self.event = mp.get_context('spawn').Event()
+
+    def wrap(self, stages: list[Stage]) -> list[Stage]:
+        """The stages with decode's process behind the gate; every other stage unchanged."""
+        return [s._replace(process=partial(gated_decode, self.event, self.dummy, self.delay_s, self.wait_s, s.process))
+                if s.name == 'decode' else s for s in stages]
+
+    def rearm(self) -> None:
+        """Close the gate for the next dummy (only while nothing is in flight)."""
+        self.event.clear()
+
+
+def gated_decode(event, dummy: str, delay_s: float, wait_s: float, process: Callable, state, video: str):
+    """decode's process behind the gate: the dummy's worker opens it, a real video's worker waits for it."""
+    decoded = process(state, video)
+    if video == dummy:
+        # Open the gate a moment after this result is handed on; a daemon thread never keeps the worker alive.
+        timer = threading.Timer(delay_s, event.set)
+        timer.daemon = True
+        timer.start()
+    elif not event.wait(wait_s):
+        # The dummy never left decode (it failed or hung): fail rather than wait forever.
+        raise TimeoutError(f'{video}: waited {wait_s:g} s for the timing dummy to leave decode')
+    return decoded
 
 
 def execute(cfg: Config, videos_dir: str, out_dir: str,
@@ -224,7 +281,8 @@ def execute(cfg: Config, videos_dir: str, out_dir: str,
         dummy = copy_dummy(tmp, videos)
         # Every frames and canvases block comes from these pools, allocated before anything is timed.
         stores = create_pools(prefix, pool_sizes(cfg, infos))
-        stages = build(cfg, stores)
+        # The decode gate keeps the dummy's frames ahead of every real video's out of decode.
+        stages = DecodeGate(dummy).wrap(build(cfg, stores))
         # Saving is opt-in; the dummy's results are never saved.
         if save_root is not None:
             stages = with_savers(stages, cfg, save_root, skip=dummy, savers=savers or SAVERS)
