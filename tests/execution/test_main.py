@@ -202,8 +202,9 @@ def test_block_size_estimates():
     assert m.canvases_block_bytes(info, 4, 10, 1.0) == 5 * 70 * 130 * 3
     # Scale 1.5: grid round(7*1.5)=10 by round(13*1.5)=20 tiles.
     assert m.canvases_block_bytes(info, 4, 10, 1.5) == 5 * 100 * 200 * 3
-    # Rounding up: one sampled frame still gets room for a second canvas; 119 (jnc2's failing video) get 149.
-    assert m.canvases_block_bytes(m.VideoInfo('v', 130, 70, 1), 4, 10, 1.0) == 2 * 70 * 130 * 3
+    # Rounding up: the smallest video (2 frames, both sampled) gets room for 3 canvases; 119 (jnc2's failing video) get 149.
+    assert len(frame_selection(2, 4)[0]) == 2
+    assert m.canvases_block_bytes(m.VideoInfo('v', 130, 70, 2), 4, 10, 1.0) == 3 * 70 * 130 * 3
     assert m.canvases_block_bytes(m.VideoInfo('v', 130, 70, 237), 2, 10, 1.0) == 149 * 70 * 130 * 3
 
 
