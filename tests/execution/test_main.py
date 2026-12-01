@@ -13,7 +13,8 @@ import pytest
 from execution import main as m
 from execution.config import Config, StageSystem, System
 from tests.execution import fake_stages as fs
-from tests.execution.test_stages import make_cfg
+from execution.stages import frame_selection
+from tests.execution.test_stages import TS, make_cfg
 
 
 def write_video(path: Path, n_frames: int, size=(32, 24)) -> str:
@@ -196,10 +197,38 @@ def test_block_size_estimates():
     info = m.VideoInfo('v', 130, 70, 10)
     # s=4 over 10 frames: sampled [0,4,8,9], needed [0,1,3,4,7,8,9].
     assert m.frames_block_bytes(info, 4) == 7 * 70 * 130 * 3
-    # Canvases: one per sampled frame, sized as pack sizes them (7x13 grid of 10 px tiles at scale 1).
-    assert m.canvases_block_bytes(info, 4, 10, 1.0) == 4 * 70 * 130 * 3
+    # Canvases: ceil(1.25) per sampled frame (4 -> 5), sized as pack sizes them (7x13 grid of 10 px tiles at scale 1).
+    assert m.CANVASES_PER_SAMPLED_FRAME == 1.25
+    assert m.canvases_block_bytes(info, 4, 10, 1.0) == 5 * 70 * 130 * 3
     # Scale 1.5: grid round(7*1.5)=10 by round(13*1.5)=20 tiles.
-    assert m.canvases_block_bytes(info, 4, 10, 1.5) == 4 * 100 * 200 * 3
+    assert m.canvases_block_bytes(info, 4, 10, 1.5) == 5 * 100 * 200 * 3
+    # Rounding up: one sampled frame still gets room for a second canvas; 119 (jnc2's failing video) get 149.
+    assert m.canvases_block_bytes(m.VideoInfo('v', 130, 70, 1), 4, 10, 1.0) == 2 * 70 * 130 * 3
+    assert m.canvases_block_bytes(m.VideoInfo('v', 130, 70, 237), 2, 10, 1.0) == 149 * 70 * 130 * 3
+
+
+def test_a_canvases_slot_holds_more_canvases_than_sampled_frames(tmp_path):
+    # s=2 over 237 frames samples 119, as jnc2's failing video did; it packed them into 120 canvases.
+    cfg = cfg_with(tmp_path)
+    info = m.VideoInfo('v', 2 * TS, TS, 237)
+    assert cfg.params.sample_rate == 2 and len(frame_selection(info.frame_count, 2)[0]) == 119
+    canvas = (TS, 2 * TS, 3)
+    # A pool sized as execute() sizes it.
+    _, canvases = m.pool_sizes(cfg, [info])
+    prefix = m.frames.new_prefix()
+    try:
+        pool = m.frames.create_pool(prefix, 'canvases', 1, canvases.slot_bytes)
+        # 120 canvases (the failure) and 149 (the headroom's end) fit.
+        for n in (120, 149):
+            with m.frames.acquire(pool, (n, *canvas), 'uint8') as block:
+                block.array[-1] = 255
+            m.frames.release(pool, block.block)
+        # Past the headroom the video still fails loudly instead of overrunning the slot.
+        with pytest.raises(ValueError, match=r'canvases block of shape \(150, .* but the pool\'s slots hold'):
+            with m.frames.acquire(pool, (150, *canvas), 'uint8'):
+                pass
+    finally:
+        m.frames.unlink_all(prefix)
 
 
 def test_worst_case_uses_the_largest_video_in_each_region(tmp_path):
