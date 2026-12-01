@@ -14,7 +14,7 @@ from pathlib import Path
 
 import yaml
 
-from execution.config import DETECTOR_FIELDS
+from execution.config import DETECTOR_FIELDS, GPU_STAGES, STAGES
 
 ROOT = Path(__file__).resolve().parents[2]
 REPO = ROOT.parent
@@ -22,6 +22,8 @@ R1O3 = ROOT / 'measurements-results' / 'r1o3_clean_extraction_timing'
 OUT = ROOT / 'configs' / 'execution' / 'paper'
 CACHE = '/polyis-cache'
 RETINANET_CONFIG = '/polyis/configs/retinanet.json'
+# Decode workers; every other stage has one (see one_gpu_system).
+DECODE_WORKERS = 2
 
 # <classifier>_<tile>_<s>[_<tolerance x100>]_r<T_r x100>_<padding>_s<canvas scale x100>_<tracker>
 NAME = re.compile(r'^(?P<classifier>[^_]+)_(?P<tile>\d+)_(?P<s>\d+)(?:_(?P<tol>\d{3}))?_r(?P<tr>\d{3})_'
@@ -72,15 +74,18 @@ def build_params(dataset: str, p: dict, detectors: dict) -> dict:
 
 
 def one_gpu_system(pruned: bool) -> dict:
-    """The paper's execution runs' system section: everything on GPU 0; prune's entry only when pruning.
+    """The paper's execution runs' system section: 2 decode workers, 1 worker in every other stage, GPU stages on
+    GPU 0; prune only when pruning.
 
+    Decode is the busiest CPU stage, so it gets DECODE_WORKERS; execute()'s DecodeGate keeps the timing dummy's
+    frames ahead of every real video's out of decode, and every later stage's single worker keeps that order, so
+    the dummy finishes first and runtime_s covers exactly the real videos with the pipeline already running.
     Profiling sweeps use the same section (experiments/tools/profiling/make_configs.py), so the validation runtimes
     are measured as the final execution runs are.
     """
-    stages = {'decode': {'procs': 2}, 'classify': {'procs': 1, 'gpu': 0}, 'pack': {'procs': 2},
-              'detect': {'procs': 1, 'gpu': 0}, 'track': {'procs': 2}}
-    if pruned:
-        stages['prune'] = {'procs': 1}
+    # Every stage of execution's pipeline, in its order; prune exists only when a tolerance is set.
+    stages = {name: {'procs': DECODE_WORKERS if name == 'decode' else 1, **({'gpu': 0} if name in GPU_STAGES else {})}
+              for name in STAGES if name != 'prune' or pruned}
     return {'queue_maxsize': 2, 'stages': stages}
 
 

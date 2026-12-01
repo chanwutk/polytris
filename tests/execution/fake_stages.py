@@ -125,9 +125,31 @@ def fake_tracked(state, video):
 
 
 def fake_build(cfg, stores):
-    """build_stages replacement for main tests: one two-process stage, no models."""
+    """build_stages replacement for main tests: one two-process stage named decode (so execute() gates it), no models."""
     from execution.pipeline import Stage
-    return [Stage('fake', worker_setup, fake_tracked, 2)]
+    return [Stage('decode', worker_setup, fake_tracked, 2)]
+
+
+def sleepy(delays, state, video):
+    """Sleep the video's delay (by file name, 0 when absent), then answer like fake_tracked."""
+    time.sleep(delays.get(os.path.basename(video), 0.0))
+    return fake_tracked(state, video)
+
+
+def sleepy_echo(delays, state, video):
+    """Sleep the video's delay (by name, 0 when absent), then return the video itself."""
+    time.sleep(delays.get(os.path.basename(video), 0.0))
+    return video
+
+
+def slow_dummy_build(delay_s):
+    """build_stages replacement: two decode workers where the timing dummy takes delay_s and real videos none."""
+    from functools import partial
+    from execution.pipeline import Stage
+
+    def build(cfg, stores):
+        return [Stage('decode', worker_setup, partial(sleepy, {'timing-dummy.avi': delay_s}), 2)]
+    return build
 
 
 def fan_out(state, msg):
@@ -168,9 +190,10 @@ def none_in_fan_out(state, msg):
 
 
 def fake_build_track(cfg, stores):
-    """fake_build with the stage named 'track', so execution's track saver attaches to it."""
+    """fake_build with the stage named 'track', so execution's track saver attaches to it (one worker: only decode
+    is gated, so a later stage keeps the dummy first only with a single worker)."""
     from execution.pipeline import Stage
-    return [Stage('track', worker_setup, fake_tracked, 2)]
+    return [Stage('track', worker_setup, fake_tracked, 1)]
 
 
 def fake_build_leaking_a_slot(cfg, stores):

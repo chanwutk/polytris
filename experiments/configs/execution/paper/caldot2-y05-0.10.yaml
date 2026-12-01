@@ -27,12 +27,12 @@ system:
     classify:
       procs: 1
       gpu: 0
+    prune:
+      procs: 1
     pack:
-      procs: 2
+      procs: 1
     detect:
       procs: 1
       gpu: 0
     track:
-      procs: 2
-    prune:
       procs: 1
