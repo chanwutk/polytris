@@ -92,16 +92,24 @@ def frames_of(state, video):
     return 'frames'
 
 
-def test_the_dummys_worker_never_waits_and_opens_the_gate_later_from_a_daemon_timer():
+def test_the_dummys_worker_never_waits_and_opens_the_gate_later_from_a_timer_that_outlives_it():
     gate = m.DecodeGate(DUMMY, delay_s=0.2, wait_s=5.0)
     decode = gate.wrap([Stage('decode', fs.worker_setup, frames_of, 2)])[0].process
     start = time.perf_counter()
     assert decode(None, DUMMY) == 'frames'
-    # Returned at once, gate still closed; a daemon timer opens it about delay_s later.
+    # Returned at once, gate still closed; a timer opens it about delay_s later.
     assert time.perf_counter() - start < 0.1 and not gate.event.is_set()
+    # Not a daemon: a worker that exits right after the dummy still lets it fire.
     timers = [t for t in threading.enumerate() if isinstance(t, threading.Timer)]
-    assert timers and all(t.daemon for t in timers)
+    assert timers and not any(t.daemon for t in timers)
     assert gate.event.wait(2.0)
+
+
+def test_the_gate_opens_even_when_the_dummys_worker_gets_no_more_videos():
+    # One real video and two decode workers: the dummy's worker stops right after the dummy.
+    stages = m.DecodeGate(DUMMY, wait_s=5.0).wrap(two_decode_workers({'timing-dummy.avi': 0.3}))
+    results = list(run(stages, [DUMMY, '/videos/a.avi'], queue_maxsize=2))
+    assert results == [DUMMY, '/videos/a.avi']
 
 
 def test_a_real_videos_worker_returns_once_the_gate_is_open_and_times_out_otherwise():

@@ -228,7 +228,7 @@ class DecodeGate:
 
     The dummy is fed first, but two decode workers start it and the first real video together, and either can finish
     first.  Gated decode workers share one event: the worker that decoded the dummy sets it delay_s later (from a
-    daemon timer, so its own result goes out at once and the queue's background thread has time to send it), and a
+    timer thread, so its own result goes out at once and the queue's background thread has time to send it), and a
     worker that decoded a real video waits for it before handing its result on.  Every later stage has one worker,
     which keeps that order, so the dummy's result arrives first (execute() checks it).  Once set the event stays set,
     so no later video waits.  rearm() clears it for the next dummy of a long-lived pipeline, while nothing is in
@@ -276,9 +276,10 @@ def gated_decode(event, generation, dummy: str, delay_s: float, wait_s: float, p
     """decode's process behind the gate: the dummy's worker opens it, a real video's worker waits for it."""
     decoded = process(state, video)
     if video == dummy:
-        # Open the gate a moment after this result is handed on; a daemon thread never keeps the worker alive.
+        # Open the gate a moment after this result is handed on.  Not a daemon thread: when this worker gets no more
+        # videos it exits right away, and the interpreter waits for the timer (at most delay_s) instead of killing it
+        # unfired, which would leave the other decode workers waiting on a gate that never opens.
         timer = threading.Timer(delay_s, _open_gate, args=(event, generation, generation.value))
-        timer.daemon = True
         timer.start()
     elif not event.wait(wait_s):
         # The dummy never left decode (it failed or hung): fail rather than wait forever.
