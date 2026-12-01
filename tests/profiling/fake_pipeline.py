@@ -11,10 +11,18 @@ import os
 import time
 from functools import partial
 from pathlib import Path
+from typing import NamedTuple
 
 from execution import frames
 from execution.pipeline import Stage
 from execution.stages import Tracked
+
+
+class Msg(NamedTuple):
+    """What travels between the fake stages; like execution's Decoded, it names its video (the decode gate reads it)."""
+    video: str
+    block: frames.Block
+    seen: list
 
 
 def tag_of(cfg) -> str:
@@ -39,7 +47,7 @@ def fail_setup(stage: str, worker) -> dict:
     raise RuntimeError(f'{stage} setup failed (a model that will not load)')
 
 
-def decode(state: dict, video: str) -> dict:
+def decode(state: dict, video: str) -> Msg:
     """Begin a video: log it, take a frames slot, start its list of (stage, configuration tag).
 
     The timing dummy takes dummy_decode_s, so without the decode gate a real video would leave decode first.
@@ -49,30 +57,30 @@ def decode(state: dict, video: str) -> dict:
         time.sleep(state['dummy_decode_s'])
     with frames.new_block(state['frames'], (2, 2), 'uint8') as m:
         m.array[:] = 1
-    return {'video': video, 'block': m.block, 'seen': [('decode', state['tag'])]}
+    return Msg(video, m.block, [('decode', state['tag'])])
 
 
-def middle(state: dict, msg: dict) -> dict:
+def middle(state: dict, msg: Msg) -> Msg:
     """classify, prune, detect: record which configuration's state processed the message."""
-    if state.get('fail_on') == (state['tag'], Path(msg['video']).name):
-        raise ValueError(f'{state["stage"]} failed on {msg["video"]}')
-    return {**msg, 'seen': [*msg['seen'], (state['stage'], state['tag'])]}
+    if state.get('fail_on') == (state['tag'], Path(msg.video).name):
+        raise ValueError(f'{state["stage"]} failed on {msg.video}')
+    return msg._replace(seen=[*msg.seen, (state['stage'], state['tag'])])
 
 
-def pack(state: dict, msg: dict) -> dict:
+def pack(state: dict, msg: Msg) -> Msg:
     """Give the frames slot back (unless leaking on purpose) and record the configuration."""
     if not state.get('leak'):
-        frames.free(state['frames'], msg['block'])
+        frames.free(state['frames'], msg.block)
     return middle(state, msg)
 
 
-def track(state: dict, msg: dict) -> Tracked:
+def track(state: dict, msg: Msg) -> Tracked:
     """Finish a video: sleep the configuration's delay, log it, and encode what every stage saw in the tracks."""
     time.sleep(state['delay_s'])
-    seen = [*msg['seen'], ('track', state['tag'])]
-    log(state['log'], 'done', state['tag'], Path(msg['video']).name, json.dumps(seen))
+    seen = [*msg.seen, ('track', state['tag'])]
+    log(state['log'], 'done', state['tag'], Path(msg.video).name, json.dumps(seen))
     # The tracks depend only on the configuration and the video's name, so repeats are byte-identical.
-    return Tracked(msg['video'], {0: [[float(len(Path(msg['video']).name)), float(len(seen))]]})
+    return Tracked(msg.video, {0: [[float(len(Path(msg.video).name)), float(len(seen))]]})
 
 
 def build(log_path: str, delay_by_tracker: dict | None = None, leak: bool = False, fail_on: tuple | None = None,

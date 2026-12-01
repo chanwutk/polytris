@@ -60,6 +60,9 @@ class Stage(NamedTuple):
     # Called on every output by the stage's saver processes, outside the worker.
     save: Callable[[Any], None] | None = None
     savers: int = 1
+    # Makes the stage's output queue from (spawn context, queue_maxsize); None is a plain ctx.Queue.  Every worker of
+    # the stage puts into it (execution/main.py's DecodeGate gives decode one).
+    out_queue: Callable[[Any, int], Any] | None = None
 
 
 class PipelineError(RuntimeError):
@@ -180,8 +183,10 @@ def run(stages: list[Stage], inputs: Iterable, queue_maxsize: int,
             raise ValueError(f'stage {s.name}: savers must be >= 1 when save is set, got {s.savers}')
 
     ctx = mp.get_context('spawn')
-    # queues[i] feeds stage i; queues[-1] returns results to the caller.
-    queues = [ctx.Queue(maxsize=queue_maxsize) for _ in range(len(stages) + 1)]
+    # queues[i] feeds stage i; queues[-1] returns results to the caller.  queues[i + 1] is stage i's output queue,
+    # made by its out_queue when it has one.
+    queues = [ctx.Queue(maxsize=queue_maxsize)] + \
+        [ctx.Queue(maxsize=queue_maxsize) if s.out_queue is None else s.out_queue(ctx, queue_maxsize) for s in stages]
     err_q = ctx.Queue()
     # (process, label) pairs; label matches the prefix of that worker's error report.
     workers: list[tuple[Any, str]] = []
