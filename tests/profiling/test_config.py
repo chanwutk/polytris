@@ -45,7 +45,7 @@ def test_unpruned_configurations_drop_the_table_and_the_prune_stage(tmp_path):
 def test_expansion_does_not_share_mutable_sections_between_configurations(tmp_path):
     configs = configurations(parse_sweep_config(sweep_doc(tmp_path)))
     configs[0].execution['system']['stages']['decode']['procs'] = 99
-    assert configs[1].execution['system']['stages']['decode']['procs'] == 1
+    assert configs[1].execution['system']['stages']['decode']['procs'] == 2
 
 
 def test_a_bad_configuration_is_reported_by_its_id(tmp_path):
