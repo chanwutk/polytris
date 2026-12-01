@@ -14,7 +14,7 @@ from pathlib import Path
 
 import yaml
 
-from execution.config import DETECTOR_FIELDS
+from execution.config import DETECTOR_FIELDS, GPU_STAGES, STAGES
 
 ROOT = Path(__file__).resolve().parents[2]
 REPO = ROOT.parent
@@ -72,15 +72,16 @@ def build_params(dataset: str, p: dict, detectors: dict) -> dict:
 
 
 def one_gpu_system(pruned: bool) -> dict:
-    """The paper's execution runs' system section: everything on GPU 0; prune's entry only when pruning.
+    """The paper's execution runs' system section: one worker per stage, GPU stages on GPU 0; prune only when pruning.
 
-    Profiling sweeps use the same section (experiments/tools/profiling/make_configs.py), so the validation runtimes
-    are measured as the final execution runs are.
+    One worker per stage keeps every stage's outputs in feed order, so the timing dummy (fed first) finishes first
+    and runtime_s covers exactly the real videos with the pipeline already running.  Profiling sweeps use the same
+    section (experiments/tools/profiling/make_configs.py), so the validation runtimes are measured as the final
+    execution runs are.
     """
-    stages = {'decode': {'procs': 2}, 'classify': {'procs': 1, 'gpu': 0}, 'pack': {'procs': 2},
-              'detect': {'procs': 1, 'gpu': 0}, 'track': {'procs': 2}}
-    if pruned:
-        stages['prune'] = {'procs': 1}
+    # Every stage of execution's pipeline, in its order; prune exists only when a tolerance is set.
+    stages = {name: {'procs': 1, **({'gpu': 0} if name in GPU_STAGES else {})}
+              for name in STAGES if name != 'prune' or pruned}
     return {'queue_maxsize': 2, 'stages': stages}
 
 

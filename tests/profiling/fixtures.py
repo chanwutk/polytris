@@ -9,9 +9,10 @@ import numpy as np
 from execution.config import MISTRACK_TOLERANCES
 
 GRID_H, GRID_W = 2, 3
+# One worker per stage, as the generated sweep configs (experiments/tools/execution/make_paper_configs.py).
 SYSTEM = {'queue_maxsize': 2, 'stages': {
-    'decode': {'procs': 2}, 'classify': {'procs': 1, 'gpu': 0}, 'prune': {'procs': 1}, 'pack': {'procs': 2},
-    'detect': {'procs': 1, 'gpu': 0}, 'track': {'procs': 2}}}
+    'decode': {'procs': 1}, 'classify': {'procs': 1, 'gpu': 0}, 'prune': {'procs': 1}, 'pack': {'procs': 1},
+    'detect': {'procs': 1, 'gpu': 0}, 'track': {'procs': 1}}}
 
 
 def rate_table(per_tolerance: dict[float, int]) -> np.ndarray:
