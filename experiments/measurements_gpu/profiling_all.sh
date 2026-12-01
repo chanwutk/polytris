@@ -8,7 +8,8 @@
 # Each step runs in a throwaway polyis-polyis container on GPU 0 with the checkout at /polyis, the data and cache
 # read-only, and only <data>/polyis-data/profiling (the sweeps' output_root) and a scratch log directory writable.
 # Every sweep resumes (finished configurations are skipped), so rerunning this script continues where it stopped.
-# A failed step is logged and the next one still runs.  Progress: <data>/polyis-data/profiling/logs/<config dir name>/.
+# A failed step is logged with its exit code and the next one still runs; at the end the failed steps are listed and the
+# script exits 1.  Progress: <data>/polyis-data/profiling/logs/<config dir name>/.
 #
 # CONFIG_DIR (default experiments/configs/profiling, the validation sweeps) picks the sweep configs; the test-split
 # runs of the validation Pareto configurations use CONFIG_DIR=experiments/configs/profiling-test (written by
@@ -30,6 +31,9 @@ out=$data/polyis-data/profiling
 logs=$out/logs/${configs##*/}
 mkdir -p "$logs" "$data/profiling-script-logs"
 
+# A line in driver.log, echoed to the terminal too.
+log() { echo "$*" | tee -a "$logs/driver.log"; }
+
 # One step in a throwaway container; tetris's script loggers write under /polyis-cache/LOGS, so that is scratch.
 step() {
   docker run --rm --gpus device=0 --shm-size 64g --network host -w /polyis \
@@ -39,13 +43,24 @@ step() {
     -v "$HOME/.gurobi/gurobi.lic:/opt/gurobi/gurobi.lic:ro" polyis-polyis "$@"
 }
 
+failed=()
 for d in "${datasets[@]}"; do
   config=$configs/$d.yaml
   for cmd in "profiling.main --config $config" "profiling.evaluate --config $config --procs 16" \
              "profiling.aggregate --config $config"; do
-    echo "== $(date -Is) $d: python -m $cmd" | tee -a "$logs/driver.log"
+    log "== $(date -Is) $d: python -m $cmd"
     step python -m $cmd >> "$logs/$d.log" 2>&1
-    echo "   $(date -Is) exit $?" | tee -a "$logs/driver.log"
+    # Read the step's status at once: any later command, even the $(date) in the next line, replaces $?.
+    rc=$?
+    log "   $(date -Is) exit $rc"
+    (( rc == 0 )) || failed+=("$d: python -m $cmd (exit $rc)")
   done
 done
-echo "== $(date -Is) all datasets done" | tee -a "$logs/driver.log"
+log "== $(date -Is) all datasets done"
+if (( ${#failed[@]} > 0 )); then
+  log "== ${#failed[@]} steps failed:"
+  for f in "${failed[@]}"; do
+    log "   $f"
+  done
+  exit 1
+fi
