@@ -120,8 +120,48 @@ cdef inline void _check(GRBenv *env, GRBenv *main_env, int error, str what) exce
 # ── Public solver ────────────────────────────────────────────────────────────
 from tetris.sample.ilp.gurobi import ILPResult
 
+# Whether this process has already run its warm-up solve (each spawned worker starts False).
+_warmed_up = False
+
+# The warm-up's time limit: generous, since only the first solve in a process can stall and nothing reads its result.
+WARM_UP_TIME_LIMIT_S = 60.0
+
+
+def warm_up_instance():
+    """A small pruning ILP with window and mandatory constraints: 4 frames of a 2x2 grid, every tile covered."""
+    # One polyomino per tile per frame (ids 0-3), each one cell, so every tile has a constraint chain across frames.
+    tile_ids = np.tile(np.arange(4, dtype=np.int16).reshape(1, 2, 2), (4, 1, 1))
+    lengths = [[1, 1, 1, 1] for _ in range(4)]
+    # A sampling distance of 2 frames leaves the solver a real choice inside each window.
+    return tile_ids, lengths, np.full((2, 2), 2.0), 2, 2
+
 
 def solve_ilp(
+    cnp.ndarray tile_to_polyomino_id_arr not None,
+    list polyomino_lengths,
+    cnp.ndarray max_sampling_distance_arr not None,
+    int grid_height,
+    int grid_width,
+    double time_limit_seconds = 0.5,
+) -> ILPResult:
+    """Solve the polyomino-pruning ILP (see _solve_ilp), after one warm-up solve per process.
+
+    The first GRBoptimize in a process occasionally stalls for ~200 ms (3 of 300 fresh processes on ace; never a later
+    solve), so a short time limit would end with no solution and the video would lose every tile.  The warm-up takes
+    that stall instead: it runs once, before this process's first real solve, with a generous limit and its result
+    discarded, so time_limit_seconds keeps its meaning for every real solve.
+    """
+    global _warmed_up
+    # Warm up once per process; a failed Gurobi call raises here as it would in the real solve.
+    if not _warmed_up:
+        _solve_ilp(*warm_up_instance(), time_limit_seconds=WARM_UP_TIME_LIMIT_S)
+        _warmed_up = True
+    # The real solve.
+    return _solve_ilp(tile_to_polyomino_id_arr, polyomino_lengths, max_sampling_distance_arr, grid_height, grid_width,
+                      time_limit_seconds)
+
+
+def _solve_ilp(
     cnp.ndarray tile_to_polyomino_id_arr not None,
     list polyomino_lengths,
     cnp.ndarray max_sampling_distance_arr not None,
