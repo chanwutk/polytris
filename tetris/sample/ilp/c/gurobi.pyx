@@ -95,21 +95,25 @@ cdef inline double _now_ms():
     return _monotonic() * 1000.0
 
 # ── Error checking ───────────────────────────────────────────────────────────
-cdef inline void _check(GRBenv *env, int error, str what) except *:
-    """Raise when a Gurobi call failed (nonzero error code), with Gurobi's own message from env when there is one.
+cdef inline str _message(GRBenv *env):
+    """Gurobi's message for the last error on env, or '' (setup.py's c_string_type=str turns the C string into a str)."""
+    cdef const char *raw
+    if env == NULL:
+        return ''
+    raw = GRBgeterrormsg(env)
+    return raw if raw != NULL else ''
 
-    Every call is checked: an unchecked failure (a refused license session, a failed optimize) used to leave the
+
+cdef inline void _check(GRBenv *env, GRBenv *main_env, int error, str what) except *:
+    """Raise when a Gurobi call failed (nonzero error code), with Gurobi's own message.
+
+    A model's call can leave its message on the model's environment (env) or on the main one (main_env), so both are
+    read.  Every call is checked: an unchecked failure (a refused license session, a failed optimize) used to leave the
     model unsolved, so SolCount stayed 0 and the caller silently got an empty selection.
     """
-    cdef const char *raw
     if error == 0:
         return
-    # Gurobi's message for the last error on env (setup.py's c_string_type=str turns the C string into a str).
-    message = ''
-    if env != NULL:
-        raw = GRBgeterrormsg(env)
-        if raw != NULL:
-            message = raw
+    message = _message(env) or _message(main_env) or 'no message from Gurobi'
     raise RuntimeError(f'{what} failed (Gurobi error {error}): {message}')
 
 
@@ -219,13 +223,13 @@ def solve_ilp(
 
         # ── Build phase ──────────────────────────────────────────────────────
         # Create environment with output suppressed (before license handshake).
-        _check(env, GRBemptyenv(&env), 'GRBemptyenv')
-        _check(env, GRBsetintparam(env, "OutputFlag", 0), 'GRBsetintparam(OutputFlag)')
+        _check(env, env, GRBemptyenv(&env), 'GRBemptyenv')
+        _check(env, env, GRBsetintparam(env, "OutputFlag", 0), 'GRBsetintparam(OutputFlag)')
         # Starting the environment is the license handshake (a WLS session can be refused).
-        _check(env, GRBstartenv(env), 'GRBstartenv (check the Gurobi license)')
+        _check(env, env, GRBstartenv(env), 'GRBstartenv (check the Gurobi license)')
 
         # Create model with all variables pre-populated.
-        _check(env, GRBnewmodel(env, &model, "MinCells", num_vars, obj_arr, lb_arr, ub_arr, type_arr, NULL),
+        _check(env, env, GRBnewmodel(env, &model, "MinCells", num_vars, obj_arr, lb_arr, ub_arr, type_arr, NULL),
                'GRBnewmodel')
 
         # Release variable arrays — Gurobi has copied the data internally.
@@ -235,11 +239,11 @@ def solve_ilp(
         free(type_arr); type_arr = NULL
 
         # Set per-model time limit via the model's own environment.
-        _check(GRBgetenv(model), GRBsetdblparam(GRBgetenv(model), "TimeLimit", time_limit_seconds),
+        _check(GRBgetenv(model), env, GRBsetdblparam(GRBgetenv(model), "TimeLimit", time_limit_seconds),
                'GRBsetdblparam(TimeLimit)')
 
         # Flush pending variable additions so indices are stable.
-        _check(GRBgetenv(model), GRBupdatemodel(model), 'GRBupdatemodel')
+        _check(GRBgetenv(model), env, GRBupdatemodel(model), 'GRBupdatemodel')
 
         # ── Add temporal constraints ─────────────────────────────────────────
         for n in range(grid_height):
@@ -259,7 +263,7 @@ def solve_ilp(
                 k_first = tile_ids[b_first, n, m]
                 cind[0] = frame_offsets[b_first] + k_first
                 cval[0] = 1.0
-                _check(GRBgetenv(model), GRBaddconstr(model, 1, cind, cval, GRB_EQUAL, 1.0, NULL), 'GRBaddconstr')
+                _check(GRBgetenv(model), env, GRBaddconstr(model, 1, cind, cval, GRB_EQUAL, 1.0, NULL), 'GRBaddconstr')
 
                 # Force last coverage frame (skip if same as first).
                 b_last = pos[pos_count - 1]
@@ -267,7 +271,7 @@ def solve_ilp(
                 if b_last != b_first:
                     cind[0] = frame_offsets[b_last] + k_last
                     cval[0] = 1.0
-                    _check(GRBgetenv(model), GRBaddconstr(model, 1, cind, cval, GRB_EQUAL, 1.0, NULL),
+                    _check(GRBgetenv(model), env, GRBaddconstr(model, 1, cind, cval, GRB_EQUAL, 1.0, NULL),
                            'GRBaddconstr')
 
                 # Per-pair temporal constraints.
@@ -282,12 +286,12 @@ def solve_ilp(
                         # Gap exceeds sampling distance: both endpoints forced.
                         cind[0] = frame_offsets[b_curr] + k_curr
                         cval[0] = 1.0
-                        _check(GRBgetenv(model), GRBaddconstr(model, 1, cind, cval, GRB_EQUAL, 1.0, NULL),
+                        _check(GRBgetenv(model), env, GRBaddconstr(model, 1, cind, cval, GRB_EQUAL, 1.0, NULL),
                                'GRBaddconstr')
 
                         cind[0] = frame_offsets[b_next_avail] + k_next
                         cval[0] = 1.0
-                        _check(GRBgetenv(model), GRBaddconstr(model, 1, cind, cval, GRB_EQUAL, 1.0, NULL),
+                        _check(GRBgetenv(model), env, GRBaddconstr(model, 1, cind, cval, GRB_EQUAL, 1.0, NULL),
                                'GRBaddconstr')
 
                     else:
@@ -310,7 +314,7 @@ def solve_ilp(
                         cind[window_count] = frame_offsets[b_curr] + k_curr
                         cval[window_count] = -1.0
 
-                        _check(GRBgetenv(model),
+                        _check(GRBgetenv(model), env,
                                GRBaddconstr(model, window_count + 1, cind, cval, GRB_GREATER_EQUAL, 0.0, NULL),
                                'GRBaddconstr')
 
@@ -318,13 +322,13 @@ def solve_ilp(
 
         # ── Solve phase ──────────────────────────────────────────────────────
         solve_start = _now_ms()
-        _check(GRBgetenv(model), GRBoptimize(model), 'GRBoptimize')
+        _check(GRBgetenv(model), env, GRBoptimize(model), 'GRBoptimize')
 
         # ── Extract solution ─────────────────────────────────────────────────
         selected = set()
-        _check(GRBgetenv(model), GRBgetintattr(model, "SolCount", &sol_count), 'GRBgetintattr(SolCount)')
+        _check(GRBgetenv(model), env, GRBgetintattr(model, "SolCount", &sol_count), 'GRBgetintattr(SolCount)')
         # Termination status and proven lower bound; the bound is absent when optimization produced none.
-        _check(GRBgetenv(model), GRBgetintattr(model, "Status", &status), 'GRBgetintattr(Status)')
+        _check(GRBgetenv(model), env, GRBgetintattr(model, "Status", &status), 'GRBgetintattr(Status)')
         obj_bound = None
         if GRBgetdblattr(model, "ObjBound", &bound_value) == 0:
             obj_bound = bound_value
@@ -332,7 +336,7 @@ def solve_ilp(
             for b in range(B):
                 for k in range(len(polyomino_lengths[b])):
                     var_idx = frame_offsets[b] + k
-                    _check(GRBgetenv(model), GRBgetdblattrelement(model, "X", var_idx, &var_val),
+                    _check(GRBgetenv(model), env, GRBgetdblattrelement(model, "X", var_idx, &var_val),
                            'GRBgetdblattrelement(X)')
                     if var_val > 0.5:
                         selected.add((b, k))
