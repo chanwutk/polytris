@@ -1,16 +1,38 @@
 import numpy as np
 from tetris.sample.ilp.gurobi import ILPResult
 
+WARM_UP_TIME_LIMIT_S: float
+_warmed_up: bool
+
+def warm_up_instance() -> tuple[np.ndarray, list[list[int]], np.ndarray, int, int]:
+    """A small pruning ILP (4 frames of a 2x2 grid) for the once-per-process warm-up solve."""
+    ...
+
+def _solve_ilp(
+    tile_to_polyomino_id_arr: np.ndarray,
+    polyomino_lengths: list[list[int]],
+    max_sampling_distance_arr: np.ndarray,
+    grid_height: int,
+    grid_width: int,
+    time_limit_seconds: float = 0.5,
+) -> ILPResult:
+    """solve_ilp without the warm-up: one solve of the given instance."""
+    ...
+
 def solve_ilp(
     tile_to_polyomino_id_arr: np.ndarray,
     polyomino_lengths: list[list[int]],
     max_sampling_distance_arr: np.ndarray,
     grid_height: int,
     grid_width: int,
-    time_limit_seconds: float = 0.1,
+    time_limit_seconds: float = 0.5,
 ) -> ILPResult:
     """
     Solve the polyomino-pruning ILP using the Gurobi C API.
+
+    The first call in a process first runs one warm-up solve (warm_up_instance, WARM_UP_TIME_LIMIT_S, result
+    discarded): the first GRBoptimize in a process occasionally stalls for ~200 ms, which would end a 0.1 s solve
+    with no solution.
 
     Identical formulation to ``tetris.sample.ilp.gurobi.solve_ilp`` but
     bypasses the gurobipy Python layer and calls libgurobi directly, removing
@@ -56,7 +78,7 @@ def solve_ilp(
 
     Raises:
         MemoryError: If any internal C allocation fails.
-        RuntimeError: If ``GRBemptyenv``, ``GRBstartenv``, or ``GRBnewmodel``
-            returns a non-zero error code (e.g. invalid license).
+        RuntimeError: If any Gurobi call returns a non-zero error code (e.g. an
+            invalid license), naming the call, the code, and Gurobi's message.
     """
     ...

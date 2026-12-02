@@ -158,7 +158,7 @@ def solve_ilp(
         _warmed_up = True
     # The real solve.
     return _solve_ilp(tile_to_polyomino_id_arr, polyomino_lengths, max_sampling_distance_arr, grid_height, grid_width,
-                      time_limit_seconds)
+                      time_limit_seconds=time_limit_seconds)
 
 
 def _solve_ilp(
