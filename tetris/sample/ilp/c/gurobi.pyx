@@ -104,12 +104,12 @@ cdef inline void _check(GRBenv *env, int error, str what) except *:
     cdef const char *raw
     if error == 0:
         return
-    # Gurobi's message for the last error on env, decoded from its C string.
+    # Gurobi's message for the last error on env (setup.py's c_string_type=str turns the C string into a str).
     message = ''
     if env != NULL:
         raw = GRBgeterrormsg(env)
         if raw != NULL:
-            message = raw.decode('utf-8', 'replace')
+            message = raw
     raise RuntimeError(f'{what} failed (Gurobi error {error}): {message}')
 
 
