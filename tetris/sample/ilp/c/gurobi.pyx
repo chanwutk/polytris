@@ -101,9 +101,15 @@ cdef inline void _check(GRBenv *env, int error, str what) except *:
     Every call is checked: an unchecked failure (a refused license session, a failed optimize) used to leave the
     model unsolved, so SolCount stayed 0 and the caller silently got an empty selection.
     """
+    cdef const char *raw
     if error == 0:
         return
-    message = GRBgeterrormsg(env).decode(errors='replace') if env != NULL else ''
+    # Gurobi's message for the last error on env, decoded from its C string.
+    message = ''
+    if env != NULL:
+        raw = GRBgeterrormsg(env)
+        if raw != NULL:
+            message = raw.decode('utf-8', 'replace')
     raise RuntimeError(f'{what} failed (Gurobi error {error}): {message}')
 
 
