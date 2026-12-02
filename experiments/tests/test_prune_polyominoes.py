@@ -33,3 +33,22 @@ def test_process_video_preserves_cached_relevance_boundary(tmp_path, monkeypatch
     monkeypatch.setattr(prune, 'group_tiles_all', check_bitmaps)
     with pytest.raises(GroupingReached):
         prune.process_video('demo', 'test', 'te00.mp4', 'C', 60, 1, 'sortcython', 0.4, threshold, None)
+
+
+def test_process_video_refuses_a_solve_without_a_solution_and_writes_nothing(tmp_path, monkeypatch):
+    from tetris.sample.ilp.gurobi import ILPResult
+    # A relevant 16x16 frame, as above, but the solve stops at its time limit with no solution.
+    scores = np.full((16, 16), 255, dtype=np.uint8)
+    score_path = tmp_path / 'score.jsonl'
+    score_path.touch()
+    monkeypatch.setattr(prune.cache, 'exec', lambda *args: str(tmp_path / 'out' / '_'.join(map(str, args))))
+    monkeypatch.setattr(prune.os.path, 'exists', lambda path: True)
+    monkeypatch.setattr(prune, 'load_classification_results', lambda *args, **kwargs: [{
+        'idx': 0, 'classification_size': [16, 16], 'classification_hex': scores.tobytes().hex(),
+    }])
+    monkeypatch.setattr(prune, 'load_max_sampling_rate', lambda *args: np.ones((16, 16)))
+    monkeypatch.setattr(prune, 'solve_ilp', lambda *args, **kwargs: ILPResult(set(), 1.0, 1.0, status=9, sol_count=0))
+    with pytest.raises(RuntimeError, match=r'te00.mp4: the pruning ILP ended with status 9 \(TIME_LIMIT\) and 0 solutions'):
+        prune.process_video('demo', 'test', 'te00.mp4', 'C', 60, 1, 'sortcython', 0.4, 0.5, None)
+    # No all-zero grids were cached for the video.
+    assert not (tmp_path / 'out').exists()

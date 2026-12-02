@@ -35,6 +35,7 @@ from tetris.pack.collage import (
 from tetris.pack.group_tiles import group_tiles
 from tetris.pack.pack import pack
 from tetris.sample.ilp.c.gurobi import solve_ilp
+from tetris.sample.ilp.gurobi import check_solved
 from tetris.train.select_model_optimization import select_model_optimization
 from tetris.utilities import create_tracker, register_tracked_detections
 
@@ -279,6 +280,8 @@ def prune_scores(scores: np.ndarray, distance: np.ndarray, relevance_threshold: 
     tile_to_polyomino_id = np.asarray(tile_to_polyomino_id)
     result = solve_ilp(tile_to_polyomino_id, polyomino_lengths, distance, grid_h, grid_w,
                        time_limit_seconds=PRUNE_TIME_LIMIT_S if time_limit_s is None else time_limit_s)
+    # A solve without a usable selection would zero every tile and drop the video: fail instead.
+    check_solved(result, 'pruning')
     # Selected polyomino ids per frame (p022 rebuilds this set per frame; grouping once is equivalent).
     selected: dict[int, list[int]] = {}
     for frame, pid in result.selected:

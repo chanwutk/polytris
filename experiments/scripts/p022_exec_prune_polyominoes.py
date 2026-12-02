@@ -16,6 +16,7 @@ from tetris.utilities import format_time, ProgressBar, get_config, load_classifi
 from tetris.io import cache, store
 from tetris.pareto import build_pareto_combo_filter
 from tetris.sample.ilp.c.gurobi import solve_ilp
+from tetris.sample.ilp.gurobi import check_solved
 
 
 config = get_config()
@@ -193,6 +194,8 @@ def process_video(
         grid_width,
         time_limit_seconds=time_limit or 0.1,
     )
+    # A solve without a usable selection would zero every tile and drop the video: fail instead.
+    check_solved(ilp_result, video)
     selected = ilp_result.selected
     step_times['build_ilp'] = ilp_result.build_ms
     step_times['solve_ilp'] = ilp_result.solve_ms

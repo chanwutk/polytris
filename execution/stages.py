@@ -103,8 +103,9 @@ def prune(state: dict, c: Classified) -> Classified:
     """p022: keep only the polyominoes the ILP selects; scores become 0/255 grids."""
     try:
         pruned, result = ops.prune_scores(c.scores, state['distance'], state['relevance_threshold'])
-    except ValueError as e:
-        raise ValueError(f'{c.decoded.video}: {e}') from e
+    except (ValueError, RuntimeError) as e:
+        # Name the video in a bad grid's or a failed solve's error.
+        raise type(e)(f'{c.decoded.video}: {e}') from e
     # The solve's record travels with the grids so --save can write it (ilp.json).
     ilp = {'status': int(result.status), 'solve_ms': float(result.solve_ms), 'kept_tiles': int(np.count_nonzero(pruned))}
     return c._replace(scores=pruned, ilp=ilp)

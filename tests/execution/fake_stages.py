@@ -222,3 +222,10 @@ def failing_saver(target, directory, params, skip, msg):
     """Saver stand-in that raises on one video."""
     if os.path.basename(msg.video) == target:
         raise OSError(f'disk full on {target}')
+
+
+def prune_without_solution(state, video):
+    """A prune whose solve stopped at its time limit with no solution: check_solved must fail the run."""
+    from tetris.sample.ilp.gurobi import ILPResult, check_solved
+    check_solved(ILPResult(set(), 1.0, 1.0, status=9, sol_count=0), video)
+    return video

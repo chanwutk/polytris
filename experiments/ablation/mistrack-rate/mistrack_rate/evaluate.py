@@ -26,7 +26,7 @@ from rich.progress import (
 )
 
 from tetris.pack.adapters import group_tiles_all
-from tetris.sample.ilp.gurobi import solve_ilp
+from tetris.sample.ilp.gurobi import check_solved, solve_ilp
 from scripts.p016_tune_track_rate import (
     _build_track_presence,
     _match_detections_per_frame,
@@ -114,6 +114,8 @@ def _prune_video_bitmaps(video_data: PreparedVideoData, rate_grid: np.ndarray, t
         grid_width=GRID_COLS,
         time_limit_seconds=time_limit_seconds,
     )
+    # A solve without a usable selection would zero every tile and drop the video: fail instead.
+    check_solved(ilp_result, video_data.video)
 
     # Pre-group selected polyomino IDs by frame to avoid O(F * |selected|) scan.
     selected_by_frame: dict[int, set[int]] = defaultdict(set)

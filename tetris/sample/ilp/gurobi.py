@@ -17,6 +17,30 @@ class ILPResult(NamedTuple):
     obj_bound: float | None = None  # Best proven lower bound on the objective (tiles); None if unavailable
 
 
+# Gurobi's optimization status codes, by name, for error messages.
+STATUS_NAMES = {1: 'LOADED', 2: 'OPTIMAL', 3: 'INFEASIBLE', 4: 'INF_OR_UNBD', 5: 'UNBOUNDED', 6: 'CUTOFF',
+                7: 'ITERATION_LIMIT', 8: 'NODE_LIMIT', 9: 'TIME_LIMIT', 10: 'SOLUTION_LIMIT', 11: 'INTERRUPTED',
+                12: 'NUMERIC', 13: 'SUBOPTIMAL', 14: 'INPROGRESS', 15: 'USER_OBJ_LIMIT', 16: 'WORK_LIMIT',
+                17: 'MEM_LIMIT'}
+
+
+def check_solved(result: ILPResult, what: str) -> None:
+    """Raise unless the selection can be used: an optimal solve, or a time-limited one that found a solution.
+
+    Anything else would leave the selection empty or meaningless, and pruning with it drops the video's every tile,
+    so the caller fails instead.  what names the instance (a video) in the error.
+    """
+    # An optimal solve's selection is the optimum.
+    if result.status == GRB.OPTIMAL:
+        return
+    # A time-limited solve's selection is its best solution so far, usable only if it found one.
+    if result.status == GRB.TIME_LIMIT and (result.sol_count or 0) > 0:
+        return
+    name = STATUS_NAMES.get(result.status, 'unknown') if result.status is not None else 'missing'
+    raise RuntimeError(f'{what}: the pruning ILP ended with status {result.status} ({name}) and '
+                       f'{result.sol_count} solutions, so its selection cannot be used')
+
+
 def solve_ilp(
     tile_to_polyomino_id: "np.ndarray",
     polyomino_lengths: list[list[int]],
