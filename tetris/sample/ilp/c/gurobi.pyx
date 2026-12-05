@@ -123,11 +123,6 @@ from tetris.sample.ilp.gurobi import ILPResult
 # Gurobi's status for a solve stopped by its time limit.
 _TIME_LIMIT = 9
 
-# The web-license (WLS) token's lifetime in minutes.  Gurobi's default is 5, renewed at 90% (every 270 s) inside
-# whatever GRBoptimize is running; 24 h moves renewal to 21.6 h, past any run, and a new process starts with a fresh
-# token.  Ignored by other license types.
-WLS_TOKEN_DURATION_MIN = 1440
-
 
 def solve_ilp(
     cnp.ndarray tile_to_polyomino_id_arr not None,
@@ -262,9 +257,6 @@ def _solve_ilp(
         # Create environment with output suppressed (before license handshake).
         _check(env, env, GRBemptyenv(&env), 'GRBemptyenv')
         _check(env, env, GRBsetintparam(env, "OutputFlag", 0), 'GRBsetintparam(OutputFlag)')
-        # A long-lived web-license token, so no renewal (a ~200 ms stall inside a solve) happens within a run.
-        _check(env, env, GRBsetintparam(env, "WLSTokenDuration", WLS_TOKEN_DURATION_MIN),
-               'GRBsetintparam(WLSTokenDuration)')
         # Starting the environment is the license handshake (a WLS session can be refused).
         _check(env, env, GRBstartenv(env), 'GRBstartenv (check the Gurobi license)')
 

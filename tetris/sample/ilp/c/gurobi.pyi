@@ -1,8 +1,6 @@
 import numpy as np
 from tetris.sample.ilp.gurobi import ILPResult
 
-WLS_TOKEN_DURATION_MIN: int
-
 def _solve_ilp(
     tile_to_polyomino_id_arr: np.ndarray,
     polyomino_lengths: list[list[int]],
