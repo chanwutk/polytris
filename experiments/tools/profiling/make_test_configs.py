@@ -1,7 +1,8 @@
 """
 Write one test-split sweep config per dataset whose validation sweep is aggregated (profiling/README.md "Test split"):
 the validation sweep config (experiments/configs/profiling/<dataset>.yaml) with videoset 'test', results under
-TEST_OUTPUT_ROOT, and `configurations` listing the validation Pareto configurations (pareto.json: the union of the
+TEST_OUTPUT_ROOT, `evaluation` pointing at the ground-truth tracks (as p110 scores the test split), and
+`configurations` listing the validation Pareto configurations (pareto.json: the union of the
 fronts of every ablation condition).  Run in the polyis container after profiling.aggregate:
 
     python -m experiments.tools.profiling.make_test_configs [--datasets caldot1-y05 ...]
@@ -14,6 +15,8 @@ from pathlib import Path
 
 import yaml
 
+from experiments.evaluation.p110_accuracy_compute import (resolve_groundtruth_tracking_dataset,
+                                                         resolve_reference_tracking_source)
 from profiling.config import load_sweep_config
 
 ROOT = Path(__file__).resolve().parents[2]   # experiments/
@@ -21,6 +24,8 @@ VALID = ROOT / 'configs' / 'profiling'
 OUT = ROOT / 'configs' / 'profiling-test'
 # Test runs go to <TEST_OUTPUT_ROOT>/<dataset>/profiling, beside the validation sweeps' <dataset> directories.
 TEST_OUTPUT_ROOT = '/polyis-data/profiling/test'
+# Ground-truth tracks live under <CACHE>/<ground-truth dataset>/execution/<video file>/003_groundtruth.
+CACHE = '/polyis-cache'
 
 
 def parse_args():
@@ -29,14 +34,24 @@ def parse_args():
     return parser.parse_args()
 
 
+def ground_truth_evaluation(dataset: str) -> dict:
+    """The test split's reference tracks: the ground truth p110 scores it against, not the validation's 002_naive."""
+    # caldot1-y05 and the other detector variants share their base dataset's ground truth.
+    groundtruth_dir = os.path.join(CACHE, resolve_groundtruth_tracking_dataset(dataset), 'execution')
+    # p110 picks the ground-truth file for the test split; the track directory argument is unused there.
+    reference_dir, reference_file = resolve_reference_tracking_source('test', '', groundtruth_dir)
+    return {'reference_dir': reference_dir, 'reference_file': reference_file}
+
+
 def on_test_split(valid: dict, pareto: list[dict]) -> dict:
     """The validation sweep document rerun on the test split for the Pareto configurations only."""
     ids = [p['config_id'] for p in pareto]
     if not ids:
         raise ValueError('the validation Pareto front is empty')
-    # Everything else (grid, artifacts, references, system) stays the validation sweep's, so each test run uses
-    # exactly the execution config that was profiled.
-    return {**valid, 'videoset': 'test', 'output_root': TEST_OUTPUT_ROOT, 'configurations': sorted(ids)}
+    # Everything else (grid, artifacts, system) stays the validation sweep's, so each test run uses exactly the
+    # execution config that was profiled; only the reference tracks change to the ground truth.
+    return {**valid, 'videoset': 'test', 'output_root': TEST_OUTPUT_ROOT, 'configurations': sorted(ids),
+            'evaluation': ground_truth_evaluation(valid['dataset'])}
 
 
 def main() -> None:
