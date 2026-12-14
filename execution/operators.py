@@ -15,7 +15,7 @@ profiling calls them for every configuration of a sweep.  Each function matches 
 
 import json
 import time
-from typing import Any, NamedTuple
+from typing import Any, Callable, NamedTuple
 
 import cv2
 import numpy as np
@@ -264,10 +264,11 @@ def max_sampling_distance(table: np.ndarray, tolerance_index: int, sample_rate: 
 
 
 def prune_scores(scores: np.ndarray, distance: np.ndarray, relevance_threshold: float,
-                 time_limit_s: float | None = None) -> tuple[np.ndarray, Any]:
+                 time_limit_s: float | None = None, solve: Callable[..., Any] | None = None) -> tuple[np.ndarray, Any]:
     """p022: keep only the polyominoes the ILP selects; returns the 0/255 grids and the ILP result.
 
-    time_limit_s defaults to PRUNE_TIME_LIMIT_S, read at call time (not bound when the module loads).
+    time_limit_s defaults to PRUNE_TIME_LIMIT_S, read at call time (not bound when the module loads).  solve defaults
+    to solve_ilp; the prune stage wraps it so the Gurobi token is refreshed between solves (token_cache.py).
     """
     num_frames, grid_h, grid_w = scores.shape
     if distance.shape != (grid_h, grid_w):
@@ -277,8 +278,8 @@ def prune_scores(scores: np.ndarray, distance: np.ndarray, relevance_threshold: 
     bitmaps = (scores >= cutoff).astype(np.uint8)
     tile_to_polyomino_id, polyomino_lengths = group_tiles_all(bitmaps, PRUNE_TILEPADDING_MODE)
     tile_to_polyomino_id = np.asarray(tile_to_polyomino_id)
-    result = solve_ilp(tile_to_polyomino_id, polyomino_lengths, distance, grid_h, grid_w,
-                       time_limit_seconds=PRUNE_TIME_LIMIT_S if time_limit_s is None else time_limit_s)
+    result = (solve or solve_ilp)(tile_to_polyomino_id, polyomino_lengths, distance, grid_h, grid_w,
+                                  time_limit_seconds=PRUNE_TIME_LIMIT_S if time_limit_s is None else time_limit_s)
     # Selected polyomino ids per frame (p022 rebuilds this set per frame; grouping once is equivalent).
     selected: dict[int, list[int]] = {}
     for frame, pid in result.selected:

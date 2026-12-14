@@ -22,7 +22,7 @@ policy of who frees which block.  Blocks come from frames.Stores: execution.main
 so decode and pack take slots and pack and detect give them back.
 """
 
-from functools import partial
+from functools import cache, partial
 from typing import NamedTuple
 
 import numpy as np
@@ -37,6 +37,8 @@ from execution.operators import (  # noqa: F401
 )
 # The decoded-video and packed-canvas messages are the operators' own types.
 from execution.operators import Decoded, Packed
+from tetris.sample.ilp.c.gurobi import solve_ilp
+from tetris.sample.ilp.token_cache import TokenRefresher
 from tetris.utilities import TILEPADDING_MAPS, is_tile_padding
 
 
@@ -90,6 +92,23 @@ def classify(state: dict, d: Decoded) -> Classified:
 
 # ---------------------------------------------------------------- prune
 
+@cache
+def token_refresher() -> TokenRefresher:
+    """This process's one Gurobi token refresher (tetris/sample/ilp/token_cache.py), made at its first solve.
+
+    One per process, not per stage setup: a shared pipeline runs prune_setup once per configuration, and every
+    refresher deletes the same container-wide cache, so they must share one lock.  Not at import either: every
+    process imports this module, and the refresher needs a WLS licence.
+    """
+    return TokenRefresher.for_this_container()
+
+
+def solve_with_fresh_token(*args, **kwargs):
+    """solve_ilp holding the token lock: never during a token refresh, and refreshing in the background after."""
+    with token_refresher().solving():
+        return solve_ilp(*args, **kwargs)
+
+
 def prune_setup(cfg: Config, worker: Worker) -> dict:
     """p022's per-tile max sampling distance for this tolerance, loaded once."""
     assert cfg.params.mistrack_tolerance is not None and cfg.artifacts.max_rate_table is not None
@@ -102,9 +121,11 @@ def prune_setup(cfg: Config, worker: Worker) -> dict:
 def prune(state: dict, c: Classified) -> Classified:
     """p022: keep only the polyominoes the ILP selects; scores become 0/255 grids."""
     try:
-        pruned, result = ops.prune_scores(c.scores, state['distance'], state['relevance_threshold'])
-    except ValueError as e:
-        raise ValueError(f'{c.decoded.video}: {e}') from e
+        pruned, result = ops.prune_scores(c.scores, state['distance'], state['relevance_threshold'],
+                                          solve=solve_with_fresh_token)
+    except (ValueError, RuntimeError) as e:
+        # Name the video in a bad grid's or a failed token refresh's error.
+        raise type(e)(f'{c.decoded.video}: {e}') from e
     # The solve's record travels with the grids so --save can write it (ilp.json).
     ilp = {'status': int(result.status), 'solve_ms': float(result.solve_ms), 'kept_tiles': int(np.count_nonzero(pruned))}
     return c._replace(scores=pruned, ilp=ilp)
