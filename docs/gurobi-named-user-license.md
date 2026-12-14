@@ -5,10 +5,15 @@ The default licence is a Web License Service (WLS) licence, `~/.gurobi/gurobi.li
 renewal takes about 200 ms, so a 0.1 s pruning solve can end with no solution. A named-user academic licence is checked
 locally and makes no network calls during solves. These steps install one inside the `polyis` container on one server.
 
+> **Result, 2026-12-13, ace, Gurobi 13.0.1: this does not work.** Activation succeeds, but using the licence
+> fails with `License is not valid in a container environment`. Gurobi detects the container (grbprobe reports a
+> `CONTAINERID`) and refuses the named-user licence, even with host networking. Stay on WLS. The steps are kept as a
+> record of what was tried; the activated file is at `~/.config/gurobi/gurobi.lic` on ace's host and is unused.
+
 ## Before you start
 
-- **Gurobi's support:** Gurobi says academic named-user licences are not supported in Docker. Treat these steps as an
-  experiment, and keep the WLS licence in place until the check below passes.
+- **Gurobi's support:** Gurobi says academic named-user licences are not supported in Docker, and it enforces this
+  (see the result above).
 - **Host ID:** inside our containers Gurobi computes a host ID that differs from the host's own. Measured on ace on
   2026-12-13, it is the same in the compose container (`docker exec`) and in a throwaway
   `docker run --network host polyis-polyis`. So the key must be activated **inside a container**, and the licence file
