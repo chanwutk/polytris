@@ -39,6 +39,7 @@ includes:
     - "configs"
     - "execution"
     - "profiling"
+    - "reference"
     - "lib"
     - "tetris"
     - "scripts"

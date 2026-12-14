@@ -24,7 +24,7 @@ import torch
 from execution import frames
 from tetris import dtypes
 from tetris.classify import classify_batch_tensors, load_classifier
-from tetris.models.detector import build_detector, detect_batch
+from tetris.models.detector import build_detector, detect, detect_batch
 from tetris.pack.adapters import group_tiles_all
 from tetris.pack.collage import (
     _compute_polyomino_tile_boundaries,
@@ -376,9 +376,27 @@ def _draw_collage(canvas: np.ndarray, index_map: np.ndarray, collage: list, bloc
 
 # ---------------------------------------------------------------- detect
 
-def load_detector(detector_type: str, options: dict) -> Any:
+def load_detector(detector_type: str, options: dict, batch_size: int = DETECT_BATCH) -> Any:
     """The detector, on the worker's only visible GPU (index 0).  num_images is unused by every backend."""
-    return build_detector(detector_type, options, 0, DETECT_BATCH, 0)
+    return build_detector(detector_type, options, 0, batch_size, 0)
+
+
+def detect_frames(detector: Any, video: Decoded, batch_size: int) -> dict[int, list[list[float]]]:
+    """The reference pipeline's detection (p002): the detector on every stored frame; the frames block is only read.
+
+    batch_size 1 calls detect() once per frame exactly as p002 does; larger sizes use detect_batch.
+    """
+    detections: dict[int, list[list[float]]] = {}
+    with torch.no_grad(), frames.attach(video.frames) as fm:
+        for start in range(0, len(video.needed), batch_size):
+            ks = range(start, min(start + batch_size, len(video.needed)))
+            # Copies, so no backend can keep a view into shared memory.
+            images = [fm.array[k].copy() for k in ks]
+            outputs = [detect(images[0], detector)] if batch_size == 1 else detect_batch(images, detector)
+            for k, out in zip(ks, outputs):
+                # p002 writes an empty list when the detector returns nothing.
+                detections[int(video.needed[k])] = out.tolist() if out is not None else []
+    return detections
 
 
 def detect_canvases(detector: Any, collages: Packed, tile_size: int) -> dict[int, list[list[float]]]:

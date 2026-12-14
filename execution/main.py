@@ -163,13 +163,19 @@ def worst_case_shm_bytes(cfg: Config, infos: list[VideoInfo]) -> int:
 
 def check_shm_budget(cfg: Config, infos: list[VideoInfo], shm_dir: str = SHM_DIR) -> None:
     """Refuse to start when the worst case cannot fit in free shared memory (PLAN.md 15A)."""
-    worst = worst_case_shm_bytes(cfg, infos)
+    check_pools_fit(pool_sizes(cfg, infos), shm_dir)
+
+
+def check_pools_fit(sizes: tuple[PoolSize, PoolSize], shm_dir: str = SHM_DIR) -> None:
+    """Refuse to start when the frames and canvases pools, every slot full, cannot fit in free shared memory."""
+    frames_size, canvases_size = sizes
+    worst = sum(size.count * size.slot_bytes for size in sizes)
     stat = os.statvfs(shm_dir)
     free = stat.f_bavail * stat.f_frsize
     if worst > free:
         raise StartupError(
-            f'worst-case shared memory {worst / 2**30:.1f} GiB (up to {videos_holding_frames(cfg)} videos holding frames, '
-            f'{videos_holding_canvases(cfg)} holding canvases) exceeds {free / 2**30:.1f} GiB free in {shm_dir}; '
+            f'worst-case shared memory {worst / 2**30:.1f} GiB (up to {frames_size.count} videos holding frames, '
+            f'{canvases_size.count} holding canvases) exceeds {free / 2**30:.1f} GiB free in {shm_dir}; '
             f'lower system.queue_maxsize or stage procs, or raise shm_size')
 
 
@@ -337,7 +343,23 @@ def execute(cfg: Config, videos_dir: str, out_dir: str,
     save_root turns on per-stage saving (execution/save.py); savers replaces its saver functions (tests).
     """
     videos, infos = probe_videos(videos_dir)
-    check_shm_budget(cfg, infos)
+    # Saving is opt-in; the dummy's results are never saved.
+    wrap = None
+    if save_root is not None:
+        wrap = lambda stages, dummy: with_savers(stages, cfg, save_root, skip=dummy, savers=savers or SAVERS)
+    return run_timed(videos, infos, out_dir, cfg.system.queue_maxsize, pool_sizes(cfg, infos), partial(build, cfg),
+                     wrap=wrap, saved=save_root is not None)
+
+
+def run_timed(videos: list[str], infos: list[VideoInfo], out_dir: str, queue_maxsize: int,
+              sizes: tuple[PoolSize, PoolSize], build: Callable[[frames.Stores], list[Stage]],
+              wrap: Callable[[list[Stage], str], list[Stage]] | None = None, saved: bool = False) -> dict:
+    """The timing core, independent of any pipeline's config (execution and reference both run through it).
+
+    Pools of sizes are allocated before anything is timed, build(stores) gives the stages, wrap(stages, dummy) may
+    add to them (savers), and the run is timed from the dummy's result to the last one.  Writes the outputs.
+    """
+    check_pools_fit(sizes)
     os.makedirs(out_dir, exist_ok=True)
 
     tmp = tempfile.mkdtemp(prefix='execution-')
@@ -345,13 +367,12 @@ def execute(cfg: Config, videos_dir: str, out_dir: str,
     try:
         dummy = copy_dummy(tmp, videos)
         # Every frames and canvases block comes from these pools, allocated before anything is timed.
-        stores = create_pools(prefix, pool_sizes(cfg, infos))
+        stores = create_pools(prefix, sizes)
         # The decode gate keeps the dummy's frames ahead of every real video's out of decode.
-        stages = DecodeGate(dummy).wrap(build(cfg, stores))
-        # Saving is opt-in; the dummy's results are never saved.
-        if save_root is not None:
-            stages = with_savers(stages, cfg, save_root, skip=dummy, savers=savers or SAVERS)
-        runtime_s, results = timed_results(run(stages, [dummy, *videos], cfg.system.queue_maxsize), dummy, videos)
+        stages = DecodeGate(dummy).wrap(build(stores))
+        if wrap is not None:
+            stages = wrap(stages, dummy)
+        runtime_s, results = timed_results(run(stages, [dummy, *videos], queue_maxsize), dummy, videos)
         # A clean run gives every slot back exactly once (a missing or double release is a lifetime bug).
         frames.check_returned(stores.frames)
         frames.check_returned(stores.canvases)
@@ -361,7 +382,7 @@ def execute(cfg: Config, videos_dir: str, out_dir: str,
         frames.unlink_all(prefix)
 
     # Writing happens after the last arrival so it cannot slow the timed run.
-    return write_outputs(out_dir, results, infos, runtime_s, saved=save_root is not None)
+    return write_outputs(out_dir, results, infos, runtime_s, saved=saved)
 
 
 def main() -> int:
