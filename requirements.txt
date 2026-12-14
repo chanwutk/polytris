@@ -23,7 +23,7 @@ seaborn
 pytest
 PyYAML
 pulp
-# Pinned to the C library's version (Dockerfile): tetris/sample/ilp/token_cache.py relies on 13.0.1's behaviour.
+# Pinned to the C library's version (Dockerfile): tetris/sample/ilp/wls_token.py relies on 13.0.1's behaviour.
 gurobipy==13.0.1
 
 git+https://github.com/facebookresearch/detectron2.git

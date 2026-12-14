@@ -79,7 +79,7 @@ RUN pip install --no-build-isolation --no-cache-dir -r /polyis/requirements.txt 
     pip cache purge
 
 # Download and install the Gurobi C library + headers.  Keep this version, requirements.txt's gurobipy, and
-# tetris/sample/ilp/token_cache.py's VERIFIED_VERSIONS together: the token-cache workaround is version-specific.
+# tetris/sample/ilp/wls_token.py's VERIFIED_VERSIONS together: the token-cache workaround is version-specific.
 # The tarball extracts to gurobi1301/linux64/ so we place it under /opt/.
 RUN curl -fsSL https://packages.gurobi.com/13.0/gurobi13.0.1_linux64.tar.gz \
     | tar xz -C /opt

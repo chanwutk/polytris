@@ -268,7 +268,7 @@ def prune_scores(scores: np.ndarray, distance: np.ndarray, relevance_threshold: 
     """p022: keep only the polyominoes the ILP selects; returns the 0/255 grids and the ILP result.
 
     time_limit_s defaults to PRUNE_TIME_LIMIT_S, read at call time (not bound when the module loads).  solve defaults
-    to solve_ilp; the prune stage wraps it so the Gurobi token is refreshed between solves (token_cache.py).
+    to solve_ilp; the prune stage wraps it so the Gurobi token is refreshed between solves (wls_token.py).
     """
     num_frames, grid_h, grid_w = scores.shape
     if distance.shape != (grid_h, grid_w):
