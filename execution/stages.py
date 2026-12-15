@@ -37,6 +37,8 @@ from execution.operators import (  # noqa: F401
 )
 # The decoded-video and packed-canvas messages are the operators' own types.
 from execution.operators import Decoded, Packed
+from tetris.sample.ilp.c.gurobi import solve_ilp
+from tetris.sample.ilp.wls_token import run_with_fresh_wls_token
 from tetris.utilities import TILEPADDING_MAPS, is_tile_padding
 
 
@@ -102,9 +104,12 @@ def prune_setup(cfg: Config, worker: Worker) -> dict:
 def prune(state: dict, c: Classified) -> Classified:
     """p022: keep only the polyominoes the ILP selects; scores become 0/255 grids."""
     try:
-        pruned, result = ops.prune_scores(c.scores, state['distance'], state['relevance_threshold'])
-    except ValueError as e:
-        raise ValueError(f'{c.decoded.video}: {e}') from e
+        # Solve through this process's WLS token refresher, so no solve meets a token renewal (wls_token.py).
+        pruned, result = ops.prune_scores(c.scores, state['distance'], state['relevance_threshold'],
+                                          solve=partial(run_with_fresh_wls_token, solve_ilp))
+    except (ValueError, RuntimeError) as e:
+        # Name the video in a bad grid's or a failed token refresh's error.
+        raise type(e)(f'{c.decoded.video}: {e}') from e
     # The solve's record travels with the grids so --save can write it (ilp.json).
     ilp = {'status': int(result.status), 'solve_ms': float(result.solve_ms), 'kept_tiles': int(np.count_nonzero(pruned))}
     return c._replace(scores=pruned, ilp=ilp)
