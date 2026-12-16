@@ -175,15 +175,20 @@ def _params(data: Any) -> Params:
 
 
 def _detector(data: Any) -> Detector:
+    return parse_detector(data, 'artifacts.detector')
+
+
+def parse_detector(data: Any, where_root: str) -> Detector:
+    """A detector section (its type and that type's fields); where_root names it in errors."""
     if not isinstance(data, dict) or not isinstance(data.get('type'), str):
-        raise ConfigError('artifacts.detector: expected a mapping with a string "type"')
+        raise ConfigError(f'{where_root}: expected a mapping with a string "type"')
     if data['type'] not in DETECTOR_FIELDS:
-        raise ConfigError(f'artifacts.detector.type: must be one of {sorted(DETECTOR_FIELDS)}, got {data["type"]!r}')
+        raise ConfigError(f'{where_root}.type: must be one of {sorted(DETECTOR_FIELDS)}, got {data["type"]!r}')
     spec = DETECTOR_FIELDS[data['type']]
-    _keys(data, {'type', *spec}, 'artifacts.detector')
+    _keys(data, {'type', *spec}, where_root)
     options = {}
     for name, expected in spec.items():
-        where = f'artifacts.detector.{name}'
+        where = f'{where_root}.{name}'
         # Fields ending in _path must exist; the rest are plain typed values.
         options[name] = _existing(data[name], where) if name.endswith('_path') else _check_type(data[name], expected, where)
     return Detector(type=data['type'], options=options)
@@ -212,17 +217,19 @@ def _artifacts(data: Any, use_prune: bool) -> Artifacts:
 
 
 def _system(data: Any, use_prune: bool) -> System:
+    # Prune's entry is required only when it runs; it must be absent otherwise.
+    return parse_system(data, STAGES if use_prune else tuple(n for n in STAGES if n != 'prune'))
+
+
+def parse_system(data: Any, names: tuple[str, ...]) -> System:
+    """The system section for a pipeline of the named stages (execution's, or the reference pipeline's)."""
     data = _keys(data, {'queue_maxsize', 'stages'}, 'system')
     queue_maxsize = _check_type(data['queue_maxsize'], int, 'system.queue_maxsize')
     if queue_maxsize < 1:
         raise ConfigError(f'system.queue_maxsize: must be >= 1, got {queue_maxsize}')
-    # Prune's entry is required only when it runs; it must be absent otherwise.
-    required = set(STAGES) if use_prune else set(STAGES) - {'prune'}
-    raw = _keys(data['stages'], required, 'system.stages')
+    raw = _keys(data['stages'], set(names), 'system.stages')
     stages = {}
-    for name in STAGES:
-        if name not in raw:
-            continue
+    for name in names:
         where = f'system.stages.{name}'
         s = _flat(StageSystem, raw[name], where, optional={'gpu'})
         if s.procs < 1:
@@ -233,7 +240,7 @@ def _system(data: Any, use_prune: bool) -> System:
             raise ConfigError(f'{where}.gpu: must be >= 0, got {s.gpu}')
         stages[name] = s
     # shortcut: one prune worker until the ILP is redesigned (PLAN.md issue 17).
-    if use_prune and stages['prune'].procs != 1:
+    if 'prune' in stages and stages['prune'].procs != 1:
         raise ConfigError('system.stages.prune.procs: must be 1 (multi-worker pruning awaits the ILP redesign)')
     return System(queue_maxsize=queue_maxsize, stages=stages)
 
