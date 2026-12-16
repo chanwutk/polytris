@@ -100,7 +100,7 @@ def test_prune_fans_out_and_passes_unpruned_scores_through(tmp_path, prefix, mon
     v = all_frames(prefix)
     scores = np.full((N, H // TS, W // TS), 200, np.uint8)
     monkeypatch.setattr(ops, 'prune_scores', lambda s, distance, t_r, limit=None: (np.where(s > 0, 255, 0).astype(np.uint8),
-                                                                        FakeILP()))
+                                                                        FakeILP(), None))
     sc = Scored('/v/a.mp4', base_branch().with_(sample_rate=4), (), v, scores)
     out = st.prune(st.prune_setup(cfg, None), sc)
     assert len(out) == 2 * (1 + 2 * 2)
@@ -259,7 +259,7 @@ def test_prune_runs_one_representative_per_group(tmp_path, prefix, monkeypatch):
                    trackers=('sortcython',), reduce=True, table_values=AXIS_VALUES)
     v = all_frames(prefix)
     solves = []
-    monkeypatch.setattr(ops, 'prune_scores', lambda s, distance, t_r, limit=None: (solves.append(1) or s, FakeILP()))
+    monkeypatch.setattr(ops, 'prune_scores', lambda s, distance, t_r, limit=None: (solves.append(1) or s, FakeILP(), None))
     state = st.prune_setup(cfg, None)
     scores = np.full((N, H // TS, W // TS), 200, np.uint8)
     out1 = st.prune(state, Scored('/v/a.mp4', base_branch().with_(sample_rate=1), (), v, scores))
@@ -279,7 +279,7 @@ def test_all_ones_gaps_drop_polyominoes_whose_tiles_appear_only_once():
     rng = np.random.default_rng(0)
     scores = rng.integers(0, 256, (12, 6, 8)).astype(np.uint8)
     for t_r in (0.25, 0.5, 0.75):
-        pruned, result = ops.prune_scores(scores, np.ones((6, 8), dtype=np.int64), t_r, 5.0)
+        pruned, result, _ = ops.prune_scores(scores, np.ones((6, 8), dtype=np.int64), t_r, 5.0)
         bitmaps = (scores >= np.floor(t_r * 255)).astype(np.uint8)
         ids, _ = group_tiles_all(bitmaps, ops.PRUNE_TILEPADDING_MODE)
         ids = np.asarray(ids)

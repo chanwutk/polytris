@@ -263,9 +263,17 @@ def max_sampling_distance(table: np.ndarray, tolerance_index: int, sample_rate: 
     return np.maximum(distance, 1)
 
 
+class PruneCounts(NamedTuple):
+    """What prune took in and kept, in tiles and in polyominoes (prune's grouping, before pack regroups)."""
+    tiles_in: int               # tiles at or above the relevance threshold (p022's >= binarization)
+    polyominoes_in: int         # polyominoes those tiles group into
+    polyominoes_kept: int       # polyominoes the ILP selects
+
+
 def prune_scores(scores: np.ndarray, distance: np.ndarray, relevance_threshold: float,
-                 time_limit_s: float | None = None, solve: Callable[..., Any] | None = None) -> tuple[np.ndarray, Any]:
-    """p022: keep only the polyominoes the ILP selects; returns the 0/255 grids and the ILP result.
+                 time_limit_s: float | None = None,
+                 solve: Callable[..., Any] | None = None) -> tuple[np.ndarray, Any, PruneCounts]:
+    """p022: keep only the polyominoes the ILP selects; returns the 0/255 grids, the ILP result, and the counts.
 
     time_limit_s defaults to PRUNE_TIME_LIMIT_S, read at call time (not bound when the module loads).  solve defaults
     to solve_ilp; the prune stage wraps it so the Gurobi token is refreshed between solves (wls_token.py).
@@ -276,6 +284,8 @@ def prune_scores(scores: np.ndarray, distance: np.ndarray, relevance_threshold: 
     # p022's binarization (note >= floor, unlike p030's >).
     cutoff = np.floor(relevance_threshold * 255)
     bitmaps = (scores >= cutoff).astype(np.uint8)
+    # Count the relevant tiles now: group_tiles_all clears bitmaps in place as it groups them.
+    tiles_in = int(np.count_nonzero(bitmaps))
     tile_to_polyomino_id, polyomino_lengths = group_tiles_all(bitmaps, PRUNE_TILEPADDING_MODE)
     tile_to_polyomino_id = np.asarray(tile_to_polyomino_id)
     result = (solve or solve_ilp)(tile_to_polyomino_id, polyomino_lengths, distance, grid_h, grid_w,
@@ -288,7 +298,11 @@ def prune_scores(scores: np.ndarray, distance: np.ndarray, relevance_threshold: 
     for b in range(num_frames):
         ids = tile_to_polyomino_id[b]
         pruned[b] = (np.isin(ids, selected.get(b, [])) & (ids >= 0)).astype(np.uint8) * 255
-    return pruned, result
+    # Counts over what was built above: relevant tiles, every frame's polyominoes, and the selected ones.
+    counts = PruneCounts(tiles_in=tiles_in,
+                         polyominoes_in=sum(len(lengths) for lengths in polyomino_lengths),
+                         polyominoes_kept=len(result.selected))
+    return pruned, result, counts
 
 
 # ---------------------------------------------------------------- pack

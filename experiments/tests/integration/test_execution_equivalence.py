@@ -93,7 +93,7 @@ def solve_times(tree: harness.Tree, configs: list[dict]) -> list[dict]:
                     scores, _ = ops.classify_frames(state, decoded)
                 finally:
                     frames.unlink(decoded.frames)
-                _, result = ops.prune_scores(scores, distance, c['relevance_threshold'])
+                _, result, _ = ops.prune_scores(scores, distance, c['relevance_threshold'])
                 out.append({'prune': prune_param_str(c), 'video': video, 'status': int(result.status),
                             'solve_ms': float(result.solve_ms)})
     finally:
