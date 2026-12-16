@@ -105,13 +105,16 @@ def prune(state: dict, c: Classified) -> Classified:
     """p022: keep only the polyominoes the ILP selects; scores become 0/255 grids."""
     try:
         # Solve through this process's WLS token refresher, so no solve meets a token renewal (wls_token.py).
-        pruned, result = ops.prune_scores(c.scores, state['distance'], state['relevance_threshold'],
-                                          solve=partial(run_with_fresh_wls_token, solve_ilp))
+        pruned, result, counts = ops.prune_scores(c.scores, state['distance'], state['relevance_threshold'],
+                                                  solve=partial(run_with_fresh_wls_token, solve_ilp))
     except (ValueError, RuntimeError) as e:
         # Name the video in a bad grid's or a failed token refresh's error.
         raise type(e)(f'{c.decoded.video}: {e}') from e
-    # The solve's record travels with the grids so --save can write it (ilp.json).
-    ilp = {'status': int(result.status), 'solve_ms': float(result.solve_ms), 'kept_tiles': int(np.count_nonzero(pruned))}
+    # The solve's record travels with the grids so --save (ilp.json) and profiling can read it: tiles and
+    # polyominoes in, and what the ILP kept of each.
+    ilp = {'status': int(result.status), 'solve_ms': float(result.solve_ms), 'tiles_in': counts.tiles_in,
+           'kept_tiles': int(np.count_nonzero(pruned)), 'polyominoes_in': counts.polyominoes_in,
+           'polyominoes_kept': counts.polyominoes_kept}
     return c._replace(scores=pruned, ilp=ilp)
 
 

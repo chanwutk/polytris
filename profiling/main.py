@@ -15,6 +15,7 @@ always runs isolated).  dedup_pruning leaves out duplicates either way.  Under <
   invocations.jsonl            one line per run of this command: start, end, wall_s, mode, ran, skipped, failed, error
   runs/<id>/config.yaml        the configuration's execution config
   runs/<id>/tracks/            execution's --out: <video stem>.jsonl per video and summary.json
+                               (shared pipelines also write counts.jsonl, each stage's counts per video)
   runs/<id>/result.json        written last: parameters, runtime_s, frames, video files, saved, duplicate_of, wall_s,
                                pipeline (its number; null when isolated)
   runs/<id>/error.txt          instead of result.json when the configuration failed (why, and the end of stderr)

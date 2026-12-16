@@ -131,7 +131,7 @@ def solve_ilp(state: dict, sc: Scored, tracker: str, tolerance: float, relevance
     """
     s = sc.branch['sample_rate']
     try:
-        pruned, result = ops.prune_scores(sc.scores, _distance(state, tracker, tolerance, s), relevance_threshold,
+        pruned, result, _ = ops.prune_scores(sc.scores, _distance(state, tracker, tolerance, s), relevance_threshold,
                                           state['time_limit_s'])
     except ValueError as e:
         raise ValueError(f'{sc.video}: {e}') from e

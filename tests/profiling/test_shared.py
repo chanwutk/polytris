@@ -6,6 +6,7 @@ import os
 from functools import partial
 from pathlib import Path
 
+import numpy as np
 import pytest
 import yaml
 
@@ -15,6 +16,7 @@ from execution import stages as execution_stages
 from execution.config import load_config, parse_config
 from execution.main import StartupError, execute, pool_sizes, probe_videos
 from execution.pipeline import PipelineError, Stage, Worker
+from execution.stages import Classified, Decoded, Detected, Packed, Tracked
 from profiling import shared as sh
 from profiling.config import configurations, parse_sweep_config
 from tests.execution.test_main import write_video
@@ -56,7 +58,8 @@ def run(tmp_path, videos, docs, **build_kw) -> tuple[dict, list[sh.Entry], str]:
     log_path = str(tmp_path / 'events.log')
     entries = entries_for(tmp_path, docs)
     record = sh.run_pipeline(entries, videos, str(tmp_path / 'record.json'), launched_at=0.0,
-                             repeat_out=str(tmp_path / 'repeat'), build=fp.build(log_path, **build_kw))
+                             repeat_out=str(tmp_path / 'repeat'), build=fp.build(log_path, **build_kw),
+                             counters=fp.COUNTERS)
     return record, entries, log_path
 
 
@@ -128,6 +131,11 @@ def test_every_execution_stage_is_classified_as_shared_or_per_configuration():
     assert not set(sh.SHARED_SETUP) & set(sh.PER_CONFIGURATION_SETUP)
 
 
+def test_every_execution_stage_has_a_counter():
+    from execution.config import STAGES
+    assert sorted(sh.COUNTERS) == sorted(STAGES)
+
+
 # ---------------------------------------------------------------- the stage wrapper
 
 def _stage(name, process=fp.middle, **kw) -> Stage:
@@ -149,6 +157,11 @@ def _stage(name, process=fp.middle, **kw) -> Stage:
 def test_stages_that_cannot_be_shared_are_refused(builds, match):
     with pytest.raises(StartupError, match=match):
         sh.shared_stages(builds)
+
+
+def test_a_stage_without_a_counter_is_refused():
+    with pytest.raises(StartupError, match='track: no counter'):
+        sh.shared_stages({cid: [_stage('decode'), _stage('track')] for cid in 'ab'}, {'decode': fp.count})
 
 
 def test_one_gate_wraps_every_configurations_decode_alike():
@@ -182,13 +195,70 @@ def test_a_model_stage_is_set_up_once_and_a_cheap_stage_once_per_configuration()
 
 def test_a_job_is_processed_with_its_own_configurations_state_and_keeps_its_configuration():
     states = {'a': 'A', 'b': 'B'}
-    out = sh.process_job(lambda state, msg: (state, msg), states, sh.Job('b', 'm'))
-    assert out == sh.Job('b', ('B', 'm'))
-    # The warm-up marker passes without being processed.
+    out = sh.process_job('s', lambda state, msg: (state, msg), lambda o: {}, states, sh.Job('b', 'm'))
+    assert out.config == 'b' and out.message == ('B', 'm')
+    # The warm-up marker passes without being processed or counted.
     marker = sh.Job('a', None, warm_up=True)
-    assert sh.process_job(lambda *_: pytest.fail('processed the marker'), states, marker) is marker
+    assert sh.process_job('s', lambda *_: pytest.fail('processed the marker'),
+                          lambda o: pytest.fail('counted the marker'), states, marker) is marker
     with pytest.raises(KeyError, match='no state for configuration c'):
-        sh.process_job(lambda *_: None, states, sh.Job('c', 'm'))
+        sh.process_job('s', lambda *_: None, lambda o: {}, states, sh.Job('c', 'm'))
+
+
+def test_each_stage_appends_its_counts_of_its_own_output_in_order():
+    states = {'a': None}
+    job = sh.Job('a', 1)
+    # Two stages: each doubles the message and counts what it produced.
+    for name in ('first', 'second'):
+        job = sh.process_job(name, lambda _, m: m * 2, lambda o: {'value': o}, states, job)
+    assert job.message == 4 and job.counts == (('first', {'value': 2}), ('second', {'value': 4}))
+
+
+# ---------------------------------------------------------------- counting execution's messages
+
+def test_the_counters_read_execution_messages():
+    block = frames.Block('unused', (0,), '|u1')
+    decoded = Decoded('/v/a.avi', 80, 60, 10, np.array([0, 4, 8]), np.array([1, 5, 9]), np.array([0, 1, 4, 5, 8, 9]),
+                      block)
+    assert sh.count_decoded(decoded) == {'frames': 10, 'sampled': 3, 'decoded': 6}
+    assert sh.count_classified(Classified(decoded, np.zeros((3, 6, 8), np.uint8))) == {'tiles_scored': 144}
+    ilp = {'status': 2, 'solve_ms': 1.5, 'tiles_in': 8, 'kept_tiles': 4, 'polyominoes_in': 3, 'polyominoes_kept': 1}
+    assert sh.count_pruned(Classified(decoded, np.zeros((3, 6, 8), np.uint8), ilp)) == ilp
+    # Two canvases: three placements over five tiles (index map values are 1-based placement ids, 0 empty).
+    index_maps = np.zeros((2, 4, 4), np.uint16)
+    index_maps[0, 0, 0:2] = 1
+    index_maps[0, 2, 2] = 2
+    index_maps[1, 3, 1:3] = 1
+    lookups = [[((0, 0), (0, 0), 0), ((2, 2), (1, 1), 4)], [((3, 1), (2, 2), 8)]]
+    packed = Packed('/v/a.avi', 80, 60, 10, block, index_maps, lookups)
+    assert sh.count_packed(packed) == {'canvases': 2, 'polyominoes_placed': 3, 'tiles_placed': 5}
+    detected = Detected('/v/a.avi', 80, 60, 10, {0: [[0, 0, 1, 1, 0.9]], 1: [], 2: [[0, 0, 1, 1, 0.9]] * 2})
+    assert sh.count_detected(detected) == {'boxes': 3}
+    # Track 7 in two frames, track 9 in one; boxes are [track_id, x1, y1, x2, y2].
+    tracked = Tracked('/v/a.avi', {0: [[7, 0, 0, 1, 1], [9, 0, 0, 1, 1]], 1: [[7, 0, 0, 1, 1]]})
+    assert sh.count_tracked(tracked) == {'track_boxes': 3, 'tracks': 2}
+
+
+def test_counters_of_empty_outputs_are_zero():
+    block = frames.Block('unused', (0,), '|u1')
+    empty = np.zeros(0, np.int64)
+    assert sh.count_decoded(Decoded('/v/a.avi', 80, 60, 0, empty, empty, empty, block)) == \
+        {'frames': 0, 'sampled': 0, 'decoded': 0}
+    assert sh.count_packed(Packed('/v/a.avi', 80, 60, 10, block, np.zeros((0, 4, 4), np.uint16), [])) == \
+        {'canvases': 0, 'polyominoes_placed': 0, 'tiles_placed': 0}
+    assert sh.count_detected(Detected('/v/a.avi', 80, 60, 10, {0: [], 1: []})) == {'boxes': 0}
+    assert sh.count_tracked(Tracked('/v/a.avi', {})) == {'track_boxes': 0, 'tracks': 0}
+
+
+def test_write_counts_writes_one_line_per_video_in_video_order(tmp_path):
+    sh.write_counts(str(tmp_path / 'out'), {'/v/b.avi': {'track': {'tracks': 1}}, '/v/a.avi': {'track': {'tracks': 2}}})
+    lines = [json.loads(line) for line in (tmp_path / 'out' / 'counts.jsonl').read_text().splitlines()]
+    assert lines == [{'video': 'a', 'track': {'tracks': 2}}, {'video': 'b', 'track': {'tracks': 1}}]
+
+
+def test_write_counts_refuses_a_video_whose_tracks_file_it_would_overwrite(tmp_path):
+    with pytest.raises(ValueError, match='collide'):
+        sh.write_counts(str(tmp_path), {'/v/counts.avi': {}})
 
 
 # ---------------------------------------------------------------- the runner (spawned workers, stand-in stages)
@@ -206,7 +276,14 @@ def test_every_stage_uses_its_messages_configuration_and_writes_executes_outputs
             # Model stages use the one shared state; every other stage uses the message's own configuration.
             assert used == (first_tag if stage in sh.SHARED_SETUP else tag), (stage, used, tag)
     for e in entries:
-        assert sorted(os.listdir(e.out)) == ['a.jsonl', 'b.jsonl', 'c.jsonl', 'd.jsonl', 'summary.json']
+        assert sorted(os.listdir(e.out)) == ['a.jsonl', 'b.jsonl', 'c.jsonl', 'counts.jsonl', 'd.jsonl',
+                                             'summary.json']
+        # One counts line per real video (no dummy), with every stage's counts of that video's own outputs.
+        lines = [json.loads(line) for line in Path(e.out, 'counts.jsonl').read_text().splitlines()]
+        assert [line['video'] for line in lines] == ['a', 'b', 'c', 'd']
+        for line in lines:
+            assert {stage: c['video'] for stage, c in line.items() if stage != 'video'} == \
+                dict.fromkeys(['decode', 'classify', 'pack', 'detect', 'track'], f'{line["video"]}.avi')
         summary = json.loads(Path(e.out, 'summary.json').read_text())
         assert summary['videos'] == 4 and summary['frames'] == 20 and summary['saved'] is False
         assert summary['video_frames'] == {'a': 5, 'b': 8, 'c': 3, 'd': 4}
@@ -313,7 +390,8 @@ def test_the_record_holds_startup_each_configuration_the_repeat_and_shutdown(tmp
     repeat = record['repeat']
     assert repeat['id'] == entries[0].id and repeat['tracks_identical'] is True
     assert repeat['ratio'] == pytest.approx(repeat['runtime_s'] / record['ran'][0]['runtime_s'])
-    assert sorted(os.listdir(tmp_path / 'repeat')) == ['a.jsonl', 'b.jsonl', 'c.jsonl', 'd.jsonl', 'summary.json']
+    assert sorted(os.listdir(tmp_path / 'repeat')) == ['a.jsonl', 'b.jsonl', 'c.jsonl', 'counts.jsonl', 'd.jsonl',
+                                                       'summary.json']
 
 
 def test_drift_and_different_repeat_tracks_are_warned_about(capsys):

@@ -372,6 +372,60 @@ def test_prune_rejects_a_mismatched_rate_table(tmp_path):
         stages.prune(stages.prune_setup(cfg, None), Classified(decoded, synthetic_scores(2)))
 
 
+def blob_scores() -> np.ndarray:
+    """Three frames of 6x8 grids with polyominoes that touch nothing, even diagonally, so their count is unambiguous.
+
+    Frame 0: a 2x2 block at the corner and a lone tile; frame 1: a 1x3 bar; frame 2: nothing.  Relevant tiles score
+    200 (relevant at T_r 0.5), the rest 0; one tile scores exactly the cutoff floor(0.5 * 255) = 127, which p022's >=
+    counts as relevant.
+    """
+    scores = np.zeros((3, H // TS, W // TS), np.uint8)
+    scores[0, 0:2, 0:2] = 200
+    scores[0, 3, 5] = 127
+    scores[1, 5, 0:3] = 200
+    return scores
+
+
+def keep_polyominoes_at(cells: list[tuple[int, int, int]]):
+    """A stand-in solve_ilp that selects the polyominoes covering the given (frame, row, col) tiles."""
+    from tetris.sample.ilp.gurobi import ILPResult
+
+    def solve(tile_to_polyomino_id, polyomino_lengths, distance, grid_h, grid_w, time_limit_seconds=None):
+        # Look each tile's polyomino id up in prune's own grouping.
+        selected = {(b, int(tile_to_polyomino_id[b, i, j])) for b, i, j in cells}
+        return ILPResult(selected=selected, build_ms=0.0, solve_ms=1.5, status=2, sol_count=1)
+    return solve
+
+
+def test_prune_scores_counts_tiles_and_polyominoes_in_and_kept():
+    # Keep the 2x2 block of frame 0 and the bar of frame 1; drop the lone tile.
+    pruned, result, counts = operators.prune_scores(blob_scores(), np.ones((H // TS, W // TS), np.int64), 0.5,
+                                                    solve=keep_polyominoes_at([(0, 0, 0), (1, 5, 1)]))
+    assert counts == operators.PruneCounts(tiles_in=4 + 1 + 3, polyominoes_in=3, polyominoes_kept=2)
+    # The kept polyominoes' tiles are exactly the pruned grids' nonzero tiles.
+    assert np.count_nonzero(pruned) == 4 + 3 and pruned[0, 3, 5] == 0
+
+
+def test_prune_scores_counts_nothing_when_nothing_is_relevant():
+    scores = np.zeros((3, H // TS, W // TS), np.uint8)
+    pruned, _, counts = operators.prune_scores(scores, np.ones((H // TS, W // TS), np.int64), 0.5,
+                                               solve=keep_polyominoes_at([]))
+    assert counts == operators.PruneCounts(0, 0, 0) and not pruned.any()
+
+
+def test_prune_record_carries_the_counts(tmp_path, monkeypatch):
+    cfg = make_cfg(tmp_path, mistrack_tolerance=0.4)
+    np.save(cfg.artifacts.max_rate_table, np.ones((H // TS, W // TS, 9), dtype=np.int64))
+    # Solve with the stand-in, straight through (no Gurobi licence or token refresh in a unit test).
+    monkeypatch.setattr(stages, 'solve_ilp', keep_polyominoes_at([(0, 0, 0)]))
+    monkeypatch.setattr(stages, 'run_with_fresh_wls_token', lambda solve, *a, **k: solve(*a, **k))
+    decoded = Decoded('v.avi', W, H, N_FRAMES, np.array([0, 2, 4]), np.array([1, 3, 5]), np.array([]),
+                      frames.Block('unused', (0,), '|u1'))
+    out = stages.prune(stages.prune_setup(cfg, None), Classified(decoded, blob_scores()))
+    assert out.ilp == {'status': 2, 'solve_ms': 1.5, 'tiles_in': 8, 'kept_tiles': 4, 'polyominoes_in': 3,
+                       'polyominoes_kept': 1}
+
+
 # ---------------------------------------------------------------- pack
 
 
