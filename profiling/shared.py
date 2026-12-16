@@ -18,7 +18,12 @@ its last result has arrived are the next configuration's fed (the barrier), so r
 pipeline's one DecodeGate is re-armed before each configuration, so that configuration's dummy leaves decode first
 too (timed_results fails a configuration whose first result is not its dummy's); it is opened once, for the warm-up
 marker, which is no video.  Its
-tracks and summary.json are written as execute() writes them, then its entry is added to the record.  After the last
+tracks and summary.json are written as execute() writes them, then its entry is added to the record.
+
+Every job also carries each stage's counts of what it produced (COUNTERS: frames, tiles, polyominoes, canvases,
+boxes, tracks), read from the messages execution's stages already return, so execution itself records nothing.  A
+stage's input is the previous stage's output.  Each configuration's counts.jsonl (one line per video, the dummy left
+out) is written after its clock has stopped, beside its tracks.  After the last
 one, the first configuration runs again into repeat_out (the drift check).
 
 The plan (JSON): {"configurations": [{"id", "config", "out"}], "repeat_out"}: each configuration's execution config path
@@ -50,12 +55,14 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Iterator, NamedTuple
 
+import numpy as np
+
 from execution import frames
 from execution.config import Config, ConfigError, load_config
 from execution.main import (DecodeGate, is_video, VideoInfo, StartupError, check_shm_budget, copy_dummy, create_pools,
                             pool_sizes, probe_videos, timed_results, write_outputs)
 from execution.pipeline import PipelineError, Stage, Worker, run
-from execution.stages import Tracked, build_stages
+from execution.stages import Classified, Decoded, Detected, Packed, Tracked, build_stages
 from profiling.files import write_json_atomically
 
 # Stages whose setup loads a model and reads only fields fixed within a pipeline: set up once per worker.
@@ -85,6 +92,8 @@ class Job(NamedTuple):
     message: Any
     # The warm-up marker passes every stage without being processed (startup_s).
     warm_up: bool = False
+    # (stage, counts) for every stage the job has passed, in pipeline order (COUNTERS).
+    counts: tuple = ()
 
 
 class Entry(NamedTuple):
@@ -134,6 +143,58 @@ def check_one_pipeline(cfgs: dict[str, Config]) -> None:
             raise StartupError(f'configurations {ids[0]} and {cid} cannot share a pipeline: they differ in {field}')
 
 
+# ---------------------------------------------------------------- what each stage produced
+
+def count_decoded(d: Decoded) -> dict:
+    """decode: the video's frames, the frames sampled, and the frames decoded (sampled plus their diff partners)."""
+    return {'frames': int(d.frame_count), 'sampled': len(d.sampled), 'decoded': len(d.needed)}
+
+
+def count_classified(c: Classified) -> dict:
+    """classify: the tiles scored (every tile of every sampled frame)."""
+    return {'tiles_scored': int(c.scores.size)}
+
+
+def count_pruned(c: Classified) -> dict:
+    """prune: its ILP record (tiles and polyominoes in and kept, the solve's status and time)."""
+    return dict(c.ilp)
+
+
+def count_packed(p: Packed) -> dict:
+    """pack: canvases drawn, and the polyominoes and tiles placed on them (pack's own grouping, with padding)."""
+    return {'canvases': int(p.index_maps.shape[0]), 'polyominoes_placed': sum(len(o) for o in p.offset_lookups),
+            'tiles_placed': int(np.count_nonzero(p.index_maps))}
+
+
+def count_detected(d: Detected) -> dict:
+    """detect: the boxes found, in original coordinates."""
+    return {'boxes': sum(len(boxes) for boxes in d.detections.values())}
+
+
+def count_tracked(t: Tracked) -> dict:
+    """track: the track boxes written (interpolated ones included) and the distinct track ids."""
+    return {'track_boxes': sum(len(boxes) for boxes in t.frame_tracks.values()),
+            'tracks': len({int(box[0]) for boxes in t.frame_tracks.values() for box in boxes})}
+
+
+# Each execution stage's counter, called on the stage's output in its worker (a few array lengths and counts).
+COUNTERS: dict[str, Callable[[Any], dict]] = {
+    'decode': count_decoded, 'classify': count_classified, 'prune': count_pruned, 'pack': count_packed,
+    'detect': count_detected, 'track': count_tracked,
+}
+
+
+def write_counts(out_dir: str, counts: dict[str, dict]) -> None:
+    """<out_dir>/counts.jsonl: one line per video, {"video": stem, <stage>: {...}, ...}, in video order."""
+    # The tracks share the directory as <stem>.jsonl, so a video named counts would be overwritten.
+    if any(Path(v).stem == 'counts' for v in counts):
+        raise ValueError(f'a video named counts would collide with {out_dir}/counts.jsonl')
+    os.makedirs(out_dir, exist_ok=True)
+    with open(os.path.join(out_dir, 'counts.jsonl'), 'w') as f:
+        for video in sorted(counts, key=lambda v: Path(v).stem):
+            f.write(json.dumps({'video': Path(video).stem, **counts[video]}) + '\n')
+
+
 # ---------------------------------------------------------------- execution's stages, shared by configurations
 
 def setup_every_configuration(shared: bool, setups: dict[str, Callable[[Worker], Any]], worker: Worker) -> dict:
@@ -146,14 +207,17 @@ def setup_every_configuration(shared: bool, setups: dict[str, Callable[[Worker],
     return {cid: setup(worker) for cid, setup in setups.items()}
 
 
-def process_job(process: Callable[[Any, Any], Any], states: dict, job: Job) -> Job:
-    """Process the job's message with its own configuration's state, keeping the job's configuration."""
+def process_job(name: str, process: Callable[[Any, Any], Any], count: Callable[[Any], dict], states: dict,
+                job: Job) -> Job:
+    """Process the job's message with its own configuration's state, keeping the job's configuration, and add the
+    stage's counts of its output."""
     # The warm-up marker only proves the stage is set up; it carries no message.
     if job.warm_up:
         return job
     if job.config not in states:
         raise KeyError(f'no state for configuration {job.config}; this pipeline has {sorted(states)}')
-    return Job(job.config, process(states[job.config], job.message))
+    out = process(states[job.config], job.message)
+    return Job(job.config, out, counts=(*job.counts, (name, count(out))))
 
 
 def job_is_video(video: str, job: Job) -> bool:
@@ -161,8 +225,12 @@ def job_is_video(video: str, job: Job) -> bool:
     return not job.warm_up and is_video(video, job.message)
 
 
-def shared_stages(builds: dict[str, list[Stage]]) -> list[Stage]:
-    """One stage list running every configuration: builds maps each configuration id to its build_stages() list."""
+def shared_stages(builds: dict[str, list[Stage]],
+                  counters: dict[str, Callable[[Any], dict]] = COUNTERS) -> list[Stage]:
+    """One stage list running every configuration: builds maps each configuration id to its build_stages() list.
+
+    counters maps each stage name to the function that counts its output (COUNTERS for execution's stages).
+    """
     ids = list(builds)
     first = builds[ids[0]]
     names = [s.name for s in first]
@@ -177,6 +245,9 @@ def shared_stages(builds: dict[str, list[Stage]]) -> list[Stage]:
         if stage.name not in SHARED_SETUP + PER_CONFIGURATION_SETUP:
             raise StartupError(f'stage {stage.name}: not in SHARED_SETUP or PER_CONFIGURATION_SETUP; decide which '
                                f'before sharing it between configurations')
+        # Every stage's output is counted, so each needs a counter.
+        if stage.name not in counters:
+            raise StartupError(f'stage {stage.name}: no counter for its output; add one to COUNTERS')
         # A fan-out stage's outputs would need each one wrapped; savers name outputs by the build-time configuration.
         if stage.fan_out:
             raise StartupError(f'stage {stage.name}: fan-out stages are not supported in a shared pipeline')
@@ -191,18 +262,21 @@ def shared_stages(builds: dict[str, list[Stage]]) -> list[Stage]:
                 raise StartupError(f'stage {stage.name}: configurations {ids[0]} and {cid} differ in how it runs')
         setups = {cid: builds[cid][i].setup for cid in ids}
         out.append(stage._replace(setup=partial(setup_every_configuration, stage.name in SHARED_SETUP, setups),
-                                  process=partial(process_job, stage.process)))
+                                  process=partial(process_job, stage.name, stage.process, counters[stage.name])))
     return out
 
 
 # ---------------------------------------------------------------- the runner
 
-def _results_of(stream: Iterator[Job], cid: str, count: int) -> Iterator[Tracked]:
-    """The next count results from the pipeline, each checked to belong to configuration cid."""
+def _results_of(stream: Iterator[Job], cid: str, count: int, counts: dict[str, dict]) -> Iterator[Tracked]:
+    """The next count results from the pipeline, each checked to belong to configuration cid; each result's stage
+    counts go into counts, keyed by video."""
     for job in itertools.islice(stream, count):
         # The barrier means nothing of another configuration can still be in flight.
         if job.warm_up or job.config != cid:
             raise RuntimeError(f'expected a result of {cid}, got {"the warm-up marker" if job.warm_up else job.config}')
+        # Kept aside here; written only after the clock has stopped (run_one).
+        counts[job.message.video] = dict(job.counts)
         yield job.message
 
 
@@ -216,13 +290,16 @@ def run_one(stream: Iterator[Job], feed: queue.Queue, gate: DecodeGate, cid: str
     # The dummy first, then every video.
     for video in [gate.dummy, *videos]:
         feed.put(Job(cid, video))
-    runtime_s, results = timed_results(_results_of(stream, cid, len(videos) + 1), gate.dummy, videos)
+    counts: dict[str, dict] = {}
+    runtime_s, results = timed_results(_results_of(stream, cid, len(videos) + 1, counts), gate.dummy, videos)
     # Every slot is back after each configuration, as after each execute() run; the check takes every slot out of
     # the free queue, so they are put back for the next configuration.
     for pool in (stores.frames, stores.canvases):
         frames.check_returned(pool)
         for name in pool.slots:
             pool.free.put(name)
+    # The counts first (the dummy's left out), so summary.json stays the last file written.
+    write_counts(out_dir, {video: c for video, c in counts.items() if video != gate.dummy})
     summary = write_outputs(out_dir, results, infos, runtime_s, saved=False)
     return summary, time.perf_counter() - start
 
@@ -234,7 +311,7 @@ def same_tracks(a: str, b: str, videos: list[str]) -> bool:
 
 
 def run_pipeline(entries: list[Entry], videos_dir: str, record_path: str, launched_at: float, repeat_out: str,
-                 build: Build = build_stages) -> dict:
+                 build: Build = build_stages, counters: dict[str, Callable[[Any], dict]] = COUNTERS) -> dict:
     """Run every configuration of entries through one pipeline, then the first again; returns the record."""
     # Everything that can be checked before a worker starts is checked here (exit code 2).
     if not entries:
@@ -262,7 +339,7 @@ def run_pipeline(entries: list[Entry], videos_dir: str, record_path: str, launch
         # One decode gate for the pipeline's life, re-armed before each configuration (run_one); it gives every
         # configuration's build the same gated output queue for decode, as shared_stages requires.  Messages are Jobs.
         gate = DecodeGate(dummy, partial(job_is_video, dummy))
-        stages = shared_stages({cid: gate.wrap(build(cfg, stores)) for cid, cfg in cfgs.items()})
+        stages = shared_stages({cid: gate.wrap(build(cfg, stores)) for cid, cfg in cfgs.items()}, counters)
         # One input stream for the pipeline's whole life: configurations are fed into it one at a time.
         stream = run(stages, iter(feed.get, END), first.system.queue_maxsize)
         # The warm-up marker comes out once a worker of every stage has finished its setup; a setup that fails

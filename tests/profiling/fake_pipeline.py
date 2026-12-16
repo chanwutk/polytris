@@ -111,6 +111,15 @@ def build(log_path: str, delay_by_tracker: dict | None = None, leak: bool = Fals
     return make
 
 
+def count(msg) -> dict:
+    """The stand-in stages' counter: the video each output belongs to, so tests can check counts reach the right line."""
+    return {'video': Path(msg.video).name}
+
+
+# A counter for every stand-in stage (they share execution's stage names), passed to run_pipeline as counters.
+COUNTERS = dict.fromkeys(('decode', 'classify', 'prune', 'pack', 'detect', 'track'), count)
+
+
 def events(log_path: str) -> list[list[str]]:
     """The event log's lines, split into fields (the last field of a 'done' line is JSON)."""
     out = []
