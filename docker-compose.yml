@@ -21,7 +21,8 @@ services:
       - ${HOME}/.ssh:/root/.ssh
       - ${HOME}/.config:/root/.config
       - ${HOME}/.claude:/root/.claude
-      - /work/alenachao/tunnel/hota_outputs:/sota-results
+      # OTIF and LEAP raw exports (p140, R1.O2), copied from bombe's mirror after the original source was removed.
+      - ${DATA}/sota-results:/sota-results:ro
     tmpfs:
       - /tmp
     network_mode: "host"

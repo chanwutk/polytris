@@ -17,6 +17,8 @@
 # experiments/tools/profiling/make_test_configs.py; their output_root is inside the same writable directory).
 #
 # GPU and CPUSET (defaults: ace's GPU 0 and its NUMA node 0's CPUs) pick the GPU and the CPUs every step runs on.
+# Two drivers can run at once on different datasets, one per NUMA node (e.g. GPU 0 with 0-19,40-59 and GPU 4 with
+# 20-39,60-79), each with its own LOG_NAME; every dataset keeps its own output directory.
 # Unpinned, the kernel may place a run on the other node, which made decode up to ~30% slower (varying run to run).
 # The pinning is `taskset` inside the container: ace's docker is rootless on cgroup v2, which silently ignores
 # --cpuset-cpus and --cpuset-mems.  Memory is not bound; Linux allocates a page on the node of the CPU that first touches
@@ -37,8 +39,9 @@ gpu=${GPU:-0}
 cpuset=${CPUSET:-0-19,40-59}
 data=${DATA_ROOT:-/data/cwkt/data}
 out=$data/polyis-data/profiling
-# One log directory per config directory, so validation and test logs never interleave.
-logs=$out/logs/${configs##*/}
+# One log directory per config directory, so validation and test logs never interleave.  LOG_NAME (default: the
+# config directory's name) separates the logs of drivers running at the same time, e.g. one per NUMA node.
+logs=$out/logs/${LOG_NAME:-${configs##*/}}
 mkdir -p "$logs" "$data/profiling-script-logs"
 
 # A line in driver.log, echoed to the terminal too.

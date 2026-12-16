@@ -46,6 +46,8 @@ Citation will be added on publication.
 - **Gurobi license** mounted at `~/.gurobi/gurobi.lic`. The ILP-based pruning
   stage and several Cython extensions link against Gurobi at build time.
   Academic licenses are available at <https://www.gurobi.com/academia/>.
+  Use a WLS license: Gurobi refuses named-user academic licenses inside a
+  container ("License is not valid in a container environment").
 - **OTIF dataset** (see [Datasets](#datasets)).
 
 ## Setup
